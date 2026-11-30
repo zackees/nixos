@@ -74,6 +74,10 @@ BUILD_TOOLS = {
     "soldr", "soldr-daemon", "zccache", "zccache-daemon", "sccache",
     "buildkitd", "docker-buildx", "act", "bosn-daemon",
     "fbuild", "fbuild-daemon", "pytest",
+    # Caught only via the agent tree until agents stopped being demoted
+    # outside meetings (2026-11-29); comm is truncated to 15 chars.
+    "cargo-clippy", "soldr-broker", "zccache-soldr", "dylint-driver-r",
+    "nix", "nix-build", "nextest", "cargo-nextest", "uv-build",
 }
 # Agent harnesses: everything under one of these is batch work.
 AGENTS = {"clud", "claude", "codex"}
