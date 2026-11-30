@@ -11,7 +11,7 @@ Every few seconds, as root:
   nice 19. A correction to a Zoom outside an app-Zoom@ unit is logged as a
   WARNING: it means a launch path got past the wrapper. Inside the unit,
   some of Zoom's new threads still start at 0, so those are fixed quietly.
-- Agents: every process descended from an agent harness (clud, claude,
+- Agents, ONLY while Zoom is running: every process descended from an agent harness (clud, claude,
   codex) to nice 19. The harness used to start sessions at 19 itself, and
   this file relied on that; by 2026-11-19 every session ran at 0, so each
   compiler an agent spawned ran at normal priority until the next scan
@@ -24,6 +24,12 @@ Every few seconds, as root:
   full weight against Zoom's slice, so with ~25 agent scopes at weight 100
   Zoom waited for CPU as long as it ran. An idle cgroup is pre-empted by any
   non-idle one, which is what bosn.slice already relies on.
+- With no Zoom process, agents are left alone (2026-11-29): demoted agent
+  TUIs waited ~2.4x as long for a CPU as they ran, so typing in a claude
+  window under a build got below one key a second. Build tools are still
+  batch either way. When Zoom exits (and at guard start) the agent trees'
+  non-build threads go back to nice 0 / SCHED_OTHER and the kitty scopes to
+  cpu.idle=0; the demotion catches up within one scan when Zoom starts.
 - Spectacle (screenshots): every thread to nice -10 as well, silently. A
   capture under a saturated box stalled or timed out at nice 0, and a user
   unit cannot lower its own nice (DefaultLimitNICE=0), so only root can make
@@ -150,11 +156,12 @@ def cgroup_of(pid: int) -> str | None:
         return None
 
 
-def idle_agent_scopes(procs: dict[int, tuple[int, str, bool]], uid: int) -> None:
-    """cpu.idle=1 on kitty scopes with an agent in them, 0 on the rest."""
+def idle_agent_scopes(procs: dict[int, tuple[int, str, bool]], uid: int,
+                      demote: bool) -> None:
+    """cpu.idle=1 on kitty scopes with an agent in them (while demoting), 0 on the rest."""
     want = set()
     for pid, (_, name, mine) in procs.items():
-        if mine and name in AGENTS:
+        if demote and mine and name in AGENTS:
             cg = cgroup_of(pid)
             if cg and AGENT_SCOPE in cg and cg.endswith(".scope"):
                 want.add(cg)
@@ -177,13 +184,32 @@ def idle_agent_scopes(procs: dict[int, tuple[int, str, bool]], uid: int) -> None
             continue  # scope went away
 
 
+def zoom_running(uid: int, procs: dict[int, tuple[int, str, bool]]) -> bool:
+    for pid, (_, _, mine) in procs.items():
+        if not mine:
+            continue
+        try:
+            if os.readlink(f"/proc/{pid}/exe").startswith("/opt/zoom/"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def main() -> None:
     uid = pwd.getpwnam(USER).pw_uid
+    was_demoting: bool | None = None  # None: first scan, restore unconditionally
     while True:
         zoom_fixed = 0
         procs = scan(uid)
+        demote = zoom_running(uid, procs)
+        restore = not demote and was_demoting is not False
+        if demote != was_demoting:
+            print(f"Zoom {'running: demoting' if demote else 'not running: not demoting'} agents",
+                  flush=True)
+        was_demoting = demote
         agents = agent_tree(procs)
-        idle_agent_scopes(procs, uid)
+        idle_agent_scopes(procs, uid, demote)
         for pid, (_, name, mine) in procs.items():
             base = f"/proc/{pid}"
             # By the process's name, not each thread's: a daemon's workers
@@ -201,6 +227,22 @@ def main() -> None:
             is_zoom = mine and exe.startswith("/opt/zoom/")
             is_snap = mine and "-spectacle-" in exe
             is_agent = pid in agents and not (is_zoom or is_snap)
+            if restore and is_agent and not tool:
+                for t in tids:
+                    try:
+                        tid = int(t)
+                        if os.sched_getscheduler(tid) in (os.SCHED_BATCH, os.SCHED_IDLE):
+                            os.sched_setscheduler(tid, os.SCHED_OTHER, os.sched_param(0))
+                        if os.getpriority(os.PRIO_PROCESS, tid) > 0:
+                            os.setpriority(os.PRIO_PROCESS, tid, 0)
+                    except OSError:
+                        continue
+                continue
+            if is_agent and not demote:
+                if tool:
+                    is_agent = False  # still batch, via the tool rule
+                else:
+                    continue  # leave the agent's own processes alone
             for t in tids:
                 tid = int(t)
                 try:
