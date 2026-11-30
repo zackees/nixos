@@ -11,7 +11,7 @@ Every few seconds, as root:
   nice 19. A correction to a Zoom outside an app-Zoom@ unit is logged as a
   WARNING: it means a launch path got past the wrapper. Inside the unit,
   some of Zoom's new threads still start at 0, so those are fixed quietly.
-- Agents, ONLY while Zoom is running: every process descended from an agent harness (clud, claude,
+- Agents, ONLY during a Zoom meeting (see zoom_in_meeting): every process descended from an agent harness (clud, claude,
   codex) to nice 19. The harness used to start sessions at 19 itself, and
   this file relied on that; by 2026-11-19 every session ran at 0, so each
   compiler an agent spawned ran at normal priority until the next scan
@@ -24,12 +24,12 @@ Every few seconds, as root:
   full weight against Zoom's slice, so with ~25 agent scopes at weight 100
   Zoom waited for CPU as long as it ran. An idle cgroup is pre-empted by any
   non-idle one, which is what bosn.slice already relies on.
-- With no Zoom process, agents are left alone (2026-11-29): demoted agent
+- Outside a meeting, agents are left alone (2026-11-29): demoted agent
   TUIs waited ~2.4x as long for a CPU as they ran, so typing in a claude
   window under a build got below one key a second. Build tools are still
-  batch either way. When Zoom exits (and at guard start) the agent trees'
+  batch either way. When the meeting ends (60 s linger; and at guard start) the agent trees'
   non-build threads go back to nice 0 / SCHED_OTHER and the kitty scopes to
-  cpu.idle=0; the demotion catches up within one scan when Zoom starts.
+  cpu.idle=0; the demotion catches up within one scan when a meeting starts.
 - Spectacle (screenshots): every thread to nice -10 as well, silently. A
   capture under a saturated box stalled or timed out at nice 0, and a user
   unit cannot lower its own nice (DefaultLimitNICE=0), so only root can make
@@ -184,28 +184,64 @@ def idle_agent_scopes(procs: dict[int, tuple[int, str, bool]], uid: int,
             continue  # scope went away
 
 
-def zoom_running(uid: int, procs: dict[int, tuple[int, str, bool]]) -> bool:
+MEETING_PORTS = {8801, 8802}  # Zoom's media ports, used over TCP when UDP is blocked
+MEETING_LINGER = 60.0  # s; media sockets churn, so do not flap mid-call
+
+
+def zoom_in_meeting(uid: int, procs: dict[int, tuple[int, str, bool]]) -> bool:
+    """A Zoom process holds a media socket: any UDP, or TCP to 8801/8802.
+
+    Not mere presence: Zoom sits in the tray for days (2026-11-29: up 2 days,
+    no meeting), and demoting agents for all of that is what this replaced.
+    An idle client holds no UDP socket at all.
+    """
+    inodes: set[str] = set()
+    netns_pid = None
     for pid, (_, _, mine) in procs.items():
         if not mine:
             continue
         try:
-            if os.readlink(f"/proc/{pid}/exe").startswith("/opt/zoom/"):
-                return True
+            if not os.readlink(f"/proc/{pid}/exe").startswith("/opt/zoom/"):
+                continue
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                t = os.readlink(f"/proc/{pid}/fd/{fd}")
+                if t.startswith("socket:["):
+                    inodes.add(t[8:-1])
+            netns_pid = pid
         except OSError:
             continue
+    if not inodes or netns_pid is None:
+        return False
+    for table in ("udp", "udp6", "tcp", "tcp6"):
+        try:
+            with open(f"/proc/{netns_pid}/net/{table}") as f:  # io-ok: root daemon, not kitty
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if len(cols) < 10 or cols[9] not in inodes:
+                continue
+            if table.startswith("udp"):
+                return True
+            if int(cols[2].rsplit(":", 1)[1], 16) in MEETING_PORTS:
+                return True
     return False
 
 
 def main() -> None:
     uid = pwd.getpwnam(USER).pw_uid
     was_demoting: bool | None = None  # None: first scan, restore unconditionally
+    last_meeting = float("-inf")
     while True:
         zoom_fixed = 0
         procs = scan(uid)
-        demote = zoom_running(uid, procs)
+        if zoom_in_meeting(uid, procs):
+            last_meeting = time.monotonic()
+        demote = time.monotonic() - last_meeting < MEETING_LINGER
         restore = not demote and was_demoting is not False
         if demote != was_demoting:
-            print(f"Zoom {'running: demoting' if demote else 'not running: not demoting'} agents",
+            print(f"Zoom meeting {'active: demoting' if demote else 'not active: not demoting'} agents",
                   flush=True)
         was_demoting = demote
         agents = agent_tree(procs)
