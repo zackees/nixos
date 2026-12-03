@@ -5,8 +5,17 @@
 { pkgs, lib, ... }:
 
 let
+  # Build-time unit tests for the analog congestion controller and same-LAN
+  # colocation-safety invariants (stdlib only, runs inside the Nix sandbox).
+  tested = pkgs.runCommand "priority-guard-tests" { } ''
+    cp ${./priority-guard/net_qos.py} net_qos.py
+    cp ${./priority-guard/test_net_qos.py} test_net_qos.py
+    ${pkgs.python3}/bin/python3 test_net_qos.py > $out
+  '';
   guard = pkgs.runCommand "priority-guard" { } ''
+    # tests: ${tested}
     install -Dm644 ${./priority-guard/guard.py} $out/share/priority-guard/guard.py
+    install -Dm644 ${./priority-guard/net_qos.py} $out/share/priority-guard/net_qos.py
   '';
   # `spectacle -b` from a shell captures in-process and never touches the
   # D-Bus unit, so it stayed in the caller's cgroup at weight 100 and got
@@ -26,16 +35,21 @@ in
   environment.systemPackages = [ spectacleWrapper ];
 
   systemd.services.desktop-priority-guard = {
-    description = "Keep Zoom and Spectacle ahead of builds (Zoom nice -10, builds SCHED_BATCH nice 19)";
+    description = "Keep Zoom and Spectacle ahead of builds (CPU + dynamic Zoom network QoS)";
     wantedBy = [ "multi-user.target" ];
-    path = [ pkgs.uv ];
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    path = [ pkgs.uv pkgs.iproute2 pkgs.iptables pkgs.iputils pkgs.kmod ];
     environment = {
       UV_CACHE_DIR = "/var/lib/desktop-priority-guard/uv-cache";
       UV_PYTHON_INSTALL_DIR = "/var/lib/desktop-priority-guard/python";
     };
     serviceConfig = {
       ExecStart = "${pkgs.uv}/bin/uv run --quiet --python-preference only-managed --script ${guard}/share/priority-guard/guard.py";
+      ExecStopPost = "${pkgs.uv}/bin/uv run --quiet --python-preference only-managed --script ${guard}/share/priority-guard/net_qos.py --clear";
       StateDirectory = "desktop-priority-guard";
+      RuntimeDirectory = "desktop-priority-guard";
+      RuntimeDirectoryMode = "0755";
       Restart = "always";
       RestartSec = 5;
       # It has to get CPU on a saturated box to do its job.

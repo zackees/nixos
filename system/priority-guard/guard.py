@@ -52,8 +52,13 @@ Every few seconds, as root:
 
 import os
 import pwd
+import signal
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import net_qos  # noqa: E402
 
 USER = "niteris"
 NICE_ZOOM = -10
@@ -235,104 +240,120 @@ def zoom_in_meeting(uid: int, procs: dict[int, tuple[int, str, bool]]) -> bool:
 
 def main() -> None:
     uid = pwd.getpwnam(USER).pw_uid
+    qos_mgr = net_qos.ZoomNetQosManager(uid)
+    stop = False
+
+    def _on_stop(_signum: int, _frame: object) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
+
     was_demoting: bool | None = None  # None: first scan, restore unconditionally
     last_meeting = float("-inf")
-    while True:
-        zoom_fixed = 0
-        procs = scan(uid)
-        if zoom_in_meeting(uid, procs):
-            last_meeting = time.monotonic()
-        demote = time.monotonic() - last_meeting < MEETING_LINGER
-        restore = not demote and was_demoting is not False
-        if demote != was_demoting:
-            print(f"Zoom meeting {'active: demoting' if demote else 'not active: not demoting'} agents",
-                  flush=True)
-        was_demoting = demote
-        agents = agent_tree(procs)
-        idle_agent_scopes(procs, uid, demote)
-        for pid, (_, name, mine) in procs.items():
-            base = f"/proc/{pid}"
-            # By the process's name, not each thread's: a daemon's workers
-            # are called tokio-rt-worker and the like.
-            tool = name in BUILD_TOOLS
-            if not (mine or tool):
-                continue  # build tools are batch whoever runs them
-            try:
-                exe = os.readlink(f"{base}/exe")
-                tids = os.listdir(f"{base}/task")
-                with open(f"{base}/cgroup") as f:  # io-ok: root daemon, not kitty
-                    cgroup = f.read()
-            except OSError:
-                continue
-            is_zoom = mine and exe.startswith("/opt/zoom/")
-            is_snap = mine and "-spectacle-" in exe
-            is_agent = pid in agents and not (is_zoom or is_snap)
-            if restore and is_agent and not tool:
-                for t in tids:
-                    try:
-                        tid = int(t)
-                        if os.sched_getscheduler(tid) in (os.SCHED_BATCH, os.SCHED_IDLE):
-                            os.sched_setscheduler(tid, os.SCHED_OTHER, os.sched_param(0))
-                        if os.getpriority(os.PRIO_PROCESS, tid) > 0:
-                            os.setpriority(os.PRIO_PROCESS, tid, 0)
-                    except OSError:
-                        continue
-                continue
-            if is_agent and not demote:
-                if tool:
-                    is_agent = False  # still batch, via the tool rule
-                else:
-                    continue  # leave the agent's own processes alone
-            for t in tids:
-                tid = int(t)
+    try:
+        while not stop:
+            zoom_fixed = 0
+            procs = scan(uid)
+            if zoom_in_meeting(uid, procs):
+                last_meeting = time.monotonic()
+            demote = time.monotonic() - last_meeting < MEETING_LINGER
+            restore = not demote and was_demoting is not False
+            if demote != was_demoting:
+                print(f"Zoom meeting {'active: demoting' if demote else 'not active: not demoting'} agents",
+                      flush=True)
+            was_demoting = demote
+            qos_mgr.tick(demote)
+            agents = agent_tree(procs)
+            idle_agent_scopes(procs, uid, demote)
+            for pid, (_, name, mine) in procs.items():
+                base = f"/proc/{pid}"
+                # By the process's name, not each thread's: a daemon's workers
+                # are called tokio-rt-worker and the like.
+                tool = name in BUILD_TOOLS
+                if not (mine or tool):
+                    continue  # build tools are batch whoever runs them
                 try:
-                    ni = os.getpriority(os.PRIO_PROCESS, tid)
-                    if is_zoom:
-                        if ni > NICE_ZOOM:
-                            os.setpriority(os.PRIO_PROCESS, tid, NICE_ZOOM)
-                            if "/app-Zoom@" not in cgroup:
-                                zoom_fixed += 1
-                        continue
-                    if is_snap:
-                        if os.sched_getscheduler(tid) == os.SCHED_IDLE:
-                            os.sched_setscheduler(tid, os.SCHED_OTHER, os.sched_param(0))
-                        if ni > NICE_ZOOM:
-                            os.setpriority(os.PRIO_PROCESS, tid, NICE_ZOOM)
-                        continue
-                    if is_agent and ni < NICE_AGENT:
-                        os.setpriority(os.PRIO_PROCESS, tid, NICE_AGENT)
-                        ni = NICE_AGENT
-                    policy = os.sched_getscheduler(tid)
-                    if policy not in (os.SCHED_OTHER, os.SCHED_IDLE, os.SCHED_BATCH):
-                        continue  # real-time audio
-                    if tool or (mine and ni >= NICE_BUILD) or policy != os.SCHED_OTHER:
-                        if ni < NICE_BATCH:
-                            os.setpriority(os.PRIO_PROCESS, tid, NICE_BATCH)
-                        if policy != os.SCHED_BATCH:
-                            os.sched_setscheduler(tid, os.SCHED_BATCH, os.sched_param(0))
+                    exe = os.readlink(f"{base}/exe")
+                    tids = os.listdir(f"{base}/task")
+                    with open(f"{base}/cgroup") as f:  # io-ok: root daemon, not kitty
+                        cgroup = f.read()
                 except OSError:
-                    continue  # thread exited mid-scan
-        for path in IDLE_SLICES:
-            try:
-                with open(path) as f:  # io-ok: root daemon, not kitty
-                    if f.read().strip() == "1":
-                        continue
-                with open(path, "w") as f:  # io-ok: root daemon, not kitty
-                    f.write("1")
-                print(f"WARNING: {path} was not idle; something overrode "
-                      "CPUWeight=idle (check /etc/systemd/system.control)",
+                    continue
+                is_zoom = mine and exe.startswith("/opt/zoom/")
+                is_snap = mine and "-spectacle-" in exe
+                is_agent = pid in agents and not (is_zoom or is_snap)
+                if restore and is_agent and not tool:
+                    for t in tids:
+                        try:
+                            tid = int(t)
+                            if os.sched_getscheduler(tid) in (os.SCHED_BATCH, os.SCHED_IDLE):
+                                os.sched_setscheduler(tid, os.SCHED_OTHER, os.sched_param(0))
+                            if os.getpriority(os.PRIO_PROCESS, tid) > 0:
+                                os.setpriority(os.PRIO_PROCESS, tid, 0)
+                        except OSError:
+                            continue
+                    continue
+                if is_agent and not demote:
+                    if tool:
+                        is_agent = False  # still batch, via the tool rule
+                    else:
+                        continue  # leave the agent's own processes alone
+                for t in tids:
+                    tid = int(t)
+                    try:
+                        ni = os.getpriority(os.PRIO_PROCESS, tid)
+                        if is_zoom:
+                            if ni > NICE_ZOOM:
+                                os.setpriority(os.PRIO_PROCESS, tid, NICE_ZOOM)
+                                if "/app-Zoom@" not in cgroup:
+                                    zoom_fixed += 1
+                            continue
+                        if is_snap:
+                            if os.sched_getscheduler(tid) == os.SCHED_IDLE:
+                                os.sched_setscheduler(tid, os.SCHED_OTHER, os.sched_param(0))
+                            if ni > NICE_ZOOM:
+                                os.setpriority(os.PRIO_PROCESS, tid, NICE_ZOOM)
+                            continue
+                        if is_agent and ni < NICE_AGENT:
+                            os.setpriority(os.PRIO_PROCESS, tid, NICE_AGENT)
+                            ni = NICE_AGENT
+                        policy = os.sched_getscheduler(tid)
+                        if policy not in (os.SCHED_OTHER, os.SCHED_IDLE, os.SCHED_BATCH):
+                            continue  # real-time audio
+                        if tool or (mine and ni >= NICE_BUILD) or policy != os.SCHED_OTHER:
+                            if ni < NICE_BATCH:
+                                os.setpriority(os.PRIO_PROCESS, tid, NICE_BATCH)
+                            if policy != os.SCHED_BATCH:
+                                os.sched_setscheduler(tid, os.SCHED_BATCH, os.sched_param(0))
+                    except OSError:
+                        continue  # thread exited mid-scan
+            for path in IDLE_SLICES:
+                try:
+                    with open(path) as f:  # io-ok: root daemon, not kitty
+                        if f.read().strip() == "1":
+                            continue
+                    with open(path, "w") as f:  # io-ok: root daemon, not kitty
+                        f.write("1")
+                    print(f"WARNING: {path} was not idle; something overrode "
+                          "CPUWeight=idle (check /etc/systemd/system.control)",
+                          file=sys.stderr, flush=True)
+                except OSError:
+                    pass  # slice not created yet
+            if zoom_fixed:
+                print(f"WARNING: reniced {zoom_fixed} Zoom threads to {NICE_ZOOM} "
+                      "outside app-Zoom@; a launch path bypassed the wrapper",
                       file=sys.stderr, flush=True)
-            except OSError:
-                pass  # slice not created yet
-        if zoom_fixed:
-            print(f"WARNING: reniced {zoom_fixed} Zoom threads to {NICE_ZOOM} "
-                  "outside app-Zoom@; a launch path bypassed the wrapper",
-                  file=sys.stderr, flush=True)
-        # Between full scans, re-check only for Spectacle every 0.5 s: a
-        # capture lasts a few seconds, so a 3 s wait for nice -10 is most of it.
-        for _ in range(int(INTERVAL / 0.5)):
-            time.sleep(0.5)
-            boost_spectacle(uid)
+            # Between full scans, re-check only for Spectacle every 0.5 s: a
+            # capture lasts a few seconds, so a 3 s wait for nice -10 is most of it.
+            for _ in range(int(INTERVAL / 0.5)):
+                if stop:
+                    break
+                time.sleep(0.5)
+                boost_spectacle(uid)
+    finally:
+        qos_mgr.tick(False)
 
 
 if __name__ == "__main__":
