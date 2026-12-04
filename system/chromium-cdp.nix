@@ -24,6 +24,18 @@ let
   chromium-cdp = pkgs.writeShellApplication {
     name = "chromium-cdp";
     text = ''
+      # Chromium finds an already-running instance through a socket under
+      # $TMPDIR, linked from the profile's SingletonSocket. In /tmp it
+      # was aged out by tmpfiles (3 days) under a long-lived browser, after
+      # which every link click started a SECOND browser on the same profile:
+      # its cookie and history databases were locked by the first, so it came
+      # up signed out, and it held 9222 only on [::1] (#63).
+      # $XDG_RUNTIME_DIR lives exactly as long as the session and is not
+      # aged.
+      if [ -n "''${XDG_RUNTIME_DIR:-}" ]; then
+        export TMPDIR="$XDG_RUNTIME_DIR/chromium-cdp"
+        mkdir -m 700 "$TMPDIR" 2>/dev/null || true
+      fi
       exec ${pkgs.chromium}/bin/chromium \
         --user-data-dir="$HOME/.local/share/chromium-cdp" \
         --remote-debugging-port=9222 \
