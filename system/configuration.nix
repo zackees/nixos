@@ -524,7 +524,7 @@ let
   # This deliberately collides with pkgs.kitty's own kitty.desktop; lib.hiPrio
   # where it is installed is what settles that. It has to win, because
   # dockLaunchers below pins the absolute path in the system profile.
-  # ── Mouse back/forward on the desktop step virtual desktops ──
+  # ── Mouse back/forward on the desktop walk desktop history (#61) ──
   # Two containment-action plugins of our own; see pkgs/step-desktop for
   # why nothing stock will do. Bound to BackButton/ForwardButton in the
   # desktopScript below, and RollOverDesktops=false in kwinrc is what makes
@@ -1032,6 +1032,7 @@ in
       ./calendar.nix
       ./tasks.nix
       ./aux-screens-sticky.nix
+      ./desktop-history.nix
       ./zoom-screen.nix
       ./ptrace.nix
       ./wave3-heal.nix
@@ -3879,8 +3880,8 @@ in
         # and the pager wheel stop there too.
         configFile.kwinrc.Windows.RollOverDesktops = false;
 
-        # Mouse back = previous desktop, forward = next, when clicked on the
-        # desktop background. Plasma keys desktop mouse actions by the
+        # Mouse back = previously shown desktop, forward = redo or next (#61),
+        # when clicked on the desktop background. Plasma keys desktop mouse actions by the
         # Qt::MouseButton enum name, so BackButton/ForwardButton are valid
         # triggers even though the System Settings page only offers
         # left/middle/right/wheel. Same shape as plasma-manager's own

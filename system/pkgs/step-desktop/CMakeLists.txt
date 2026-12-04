@@ -26,5 +26,5 @@ function(step_plugin target id shortcut json)
   target_link_libraries(${target} Qt::Widgets Qt::DBus Plasma::Plasma KF6::ConfigCore)
 endfunction()
 
-step_plugin(stepdesktop_previous local.stepdesktop.previous "Switch One Desktop to the Left"  previous.json)
-step_plugin(stepdesktop_next     local.stepdesktop.next     "Switch One Desktop to the Right" next.json)
+step_plugin(stepdesktop_previous local.stepdesktop.previous "DesktopHistoryBack"    previous.json)
+step_plugin(stepdesktop_next     local.stepdesktop.next     "DesktopHistoryForward" next.json)
