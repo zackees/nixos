@@ -1,0 +1,11 @@
+{
+  "KPlugin": {
+    "Id": "desktop-history",
+    "Name": "Desktop history",
+    "Description": "Browser-style back/forward through the virtual desktops each screen has shown.",
+    "Version": "1.0",
+    "License": "MIT"
+  },
+  "X-Plasma-API": "javascript",
+  "KPackageStructure": "KWin/Script"
+}

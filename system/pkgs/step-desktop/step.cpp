@@ -50,12 +50,11 @@ QList<QAction *> StepDesktop::contextualActions()
     return {m_action};
 }
 
-// Fire KWin's own "Switch One Desktop to the Left/Right" through
+// Fire the desktop-history KWin script's Back/Forward shortcut through
 // kglobalaccel, the same call the panel's Desktops button makes for
-// Overview. Going through KWin's shortcut rather than the desktop D-Bus API
-// keeps two behaviours for free: with per-screen virtual desktops it acts
-// on the screen that was clicked, and it honours kwinrc's RollOverDesktops,
-// which is what turns wrap-around off.
+// Overview. Back returns to the desktop this screen showed before; Forward
+// redoes a Back or else steps one desktop right without wrapping (#61).
+// Acting inside KWin keeps it on the screen that was clicked.
 void StepDesktop::step()
 {
     auto msg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.kglobalaccel"),
@@ -78,8 +77,9 @@ void StepDesktop::step()
 // back/forward buttons hijacked for good.
 void StepDesktop::arm()
 {
-    const QString left = shortcutKeys(QStringLiteral("Switch One Desktop to the Left"), QStringLiteral("Meta+Ctrl+Left"));
-    const QString right = shortcutKeys(QStringLiteral("Switch One Desktop to the Right"), QStringLiteral("Meta+Ctrl+Right"));
+    // The desktop-history KWin script's shortcuts (system/desktop-history).
+    const QString left = shortcutKeys(QStringLiteral("DesktopHistoryBack"), QStringLiteral("Meta+Alt+Shift+Left"));
+    const QString right = shortcutKeys(QStringLiteral("DesktopHistoryForward"), QStringLiteral("Meta+Alt+Shift+Right"));
 
     auto cfg = KSharedConfig::openConfig(QStringLiteral("kcminputrc"));
     KConfigGroup mouse = cfg->group(QStringLiteral("ButtonRebinds")).group(QStringLiteral("Mouse"));
