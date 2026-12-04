@@ -3481,21 +3481,27 @@ in
     environment = {
       HERMES_HOME = "/home/niteris/dev/hermes";
       HERMES_SUPERVISED_CHILD = "1";
+      # Run the live hermes-slim source checkout -- the same code the Desktop
+      # app runs -- so Desktop never sees a code_sha mismatch and never
+      # "restarts the stale owner" by spawning a second, unsupervised gateway.
+      PYTHONPATH = "/home/niteris/dev/talos-hq/hermes-slim";
     };
     serviceConfig = {
       Type = "simple";
-      ExecStart = "${hermesPkg}/bin/hermes gateway run";
-      WorkingDirectory = "/home/niteris/dev/hermes";
+      ExecStart = "/home/niteris/dev/talos-hq/hermes-slim/.venv-desktop/bin/python -m hermes_cli.main gateway run";
+      WorkingDirectory = "/home/niteris/dev/talos-hq/hermes-slim";
+      EnvironmentFile = "/home/niteris/dev/hermes/.openrouter.env";
       Restart = "always";
       RestartSec = 5;
-      RestartForceExitStatus = 75;
-      RestartPreventExitStatus = 78;
+      # 75 = "another gateway already serves this profile": a healthy end
+      # state, never a reason to restart. 78 = config error.
+      RestartPreventExitStatus = "75 78";
       KillMode = "mixed";
       KillSignal = "SIGTERM";
       ExecReload = "/bin/kill -USR1 $MAINPID";
       # Bare interpreter, not bin/hermes: this runs after the unit stops and
       # must not inherit the wrapper's environment.
-      ExecStopPost = "-${hermesPkg.passthru.hermesVenv}/bin/python -m gateway.cgroup_cleanup";
+      ExecStopPost = "-/home/niteris/dev/talos-hq/hermes-slim/.venv-desktop/bin/python -m gateway.cgroup_cleanup";
       TimeoutStopSec = 70;
       StandardOutput = "journal";
       StandardError = "journal";
@@ -3762,10 +3768,20 @@ in
   # plasma-manager declares the panel on top of it. Both are flake inputs now,
   # locked in flake.lock; `nix flake update` is what moves them.
   home-manager.users.niteris =
-    { ... }:
+    { config, ... }:
     {
       imports = [ inputs.plasma-manager.homeModules.plasma-manager ];
       home.stateVersion = "26.05";
+      # The hermes-slim CLI looks for its gateway unit as
+      # ~/.config/systemd/user/hermes-gateway-<hash of HERMES_HOME>.service.
+      # Alias that name to systemd.user.services.hermes-gateway so `gateway
+      # restart/stop` (and the Desktop's stale-owner restart) go through
+      # systemd instead of spawning a detached duplicate gateway. Drop once
+      # talos-hq/hermes-slim#211 ships.
+      home.file.".config/systemd/user/hermes-gateway-518dd3db.service" = {
+        source = config.lib.file.mkOutOfStoreSymlink "/etc/systemd/user/hermes-gateway.service";
+        force = true;
+      };
       home.file.".local/share/plasma/plasmoids/org.niteris.media-launcher".source =
         launcherGroups.media-launcher;
       home.file.".local/share/plasma/plasmoids/org.niteris.dev-launcher".source =
@@ -4239,5 +4255,4 @@ in
   #
   # For more information, see `man configuration.nix` or https://nixos.org/manual/nixos/stable/options#opt-system.stateVersion .
   system.stateVersion = "26.05"; # Did you read the comment?
-
 }
