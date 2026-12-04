@@ -3482,6 +3482,10 @@ in
     environment = {
       HERMES_HOME = "/home/niteris/dev/hermes";
       HERMES_SUPERVISED_CHILD = "1";
+      # Drive the everyday signed-in Chromium (system/chromium-cdp.nix).
+      # config.yaml's use_real_profile instead copies ~/.config/chromium,
+      # which is empty here, into a fresh browser that is signed out (#63).
+      BROWSER_CDP_URL = "http://127.0.0.1:9222";
       # Run the live hermes-slim source checkout -- the same code the Desktop
       # app runs -- so Desktop never sees a code_sha mismatch and never
       # "restarts the stale owner" by spawning a second, unsupervised gateway.
