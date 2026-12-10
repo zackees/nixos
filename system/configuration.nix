@@ -1041,6 +1041,7 @@ in
       ./priority-guard.nix
       ./nautilus.nix
       ./lastpass.nix
+      ./dorion.nix
     ];
 
   # Use the systemd-boot EFI boot loader.
@@ -1545,15 +1546,7 @@ in
       '';
     })
     signal-desktop
-    # Discord through Dorion, a Tauri (Rust) shell around Discord's web
-    # client, not the official Electron app -- the user's choice (2026-11-19).
-    # The official client also needed its distro pinned here (nixpkgs lagged
-    # and Discord refuses stale clients) and its native modules re-staged to
-    # start at all; Dorion loads the web app, which is always current. Its
-    # WebKitGTK window takes the compositor's scale on Wayland, where the
-    # Electron one needed ozone flags to stop rendering oversized and soft.
-    # Untested trade-off: screen share and voice depend on WebKitGTK WebRTC.
-    dorion
+    # Discord via Dorion (Tauri/Rust + CEF) is declared in system/dorion.nix.
     slack               # unfree; allowUnfree below covers it
     # Zoom meetings; unfree. Screen share and camera go through PipeWire and
     # xdg-desktop-portal-kde, as OBS's do.
