@@ -260,14 +260,10 @@ let
   # Upstream ships its own desktop ID (io.github.obs_rust.OBSStudioRust); it is
   # renamed here to the obs-studio-rust names the dock pins. Stock OBS stays
   # installed alongside it.
-  # Built locally from obs-rust master b75948ece (`bosn run --task appimage-228`),
-  # not a release, so it is not fetchable: add it to the store first with
-  #   nix-store --add-fixed sha256 OBS-Studio-Rust-0.1.0-b75948ece-linux-x86_64.AppImage
-  obsRustVersion = "0.1.0-b75948ece";
-  obsRustSrc = pkgs.requireFile {
-    name = "OBS-Studio-Rust-${obsRustVersion}-linux-x86_64.AppImage";
-    hash = "sha256-2CUfCK3TrQ3HBopigR8T3sT5B2eZtm4cEwNqUls56WE=";
-    message = "Build the AppImage from obs-rust master and nix-store --add-fixed sha256 it.";
+  obsRustVersion = "1.0.1-beta.20261207";
+  obsRustSrc = pkgs.fetchurl {
+    url = "https://github.com/obs-rust/obs-studio/releases/download/obs-studio-rust-v${obsRustVersion}/OBS-Studio-Rust-${obsRustVersion}-linux-x86_64.AppImage";
+    hash = "sha256-wDL2J6Bp7G94yh17igFZ+FgsnQhx6iI/+AeA6LnR53s=";
   };
   obsRustExtracted = pkgs.appimageTools.extract {
     pname = "obs-studio-rust";
@@ -906,7 +902,7 @@ let
     # and each missing one fails the same opaque way.
     glib gtk3 cairo pango atk gdk-pixbuf at-spi2-atk at-spi2-core
     nss nspr dbus fontconfig freetype
-    libGL libdrm libxkbcommon mesa vulkan-loader
+    libGL libdrm libxkbcommon mesa vulkan-loader wayland
     # libgbm.so.1 lives in its own package now; `mesa` only brings the
     # gbm/dri_gbm.so backend. Without it every Playwright Chromium (and
     # headless shell) dies at start with "libgbm.so.1: cannot open shared
