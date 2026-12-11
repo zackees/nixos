@@ -347,11 +347,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795203779,
-        "narHash": "sha256-1CJLzv2sBcU/b8gUra9FphtU6MeKF6Id+MVz8OMDGqM=",
+        "lastModified": 1796989313,
+        "narHash": "sha256-0957bhNONm50gEoP4ga4Cb74jzMhbmJ7P+jhWlvvcfs=",
         "ref": "refs/heads/main",
-        "rev": "06f10571888359e67b2dfd85f0ffeeb58be712c2",
-        "revCount": 64,
+        "rev": "ad614aa909d9dddc94a258c4494747ea6bdf8c87",
+        "revCount": 66,
         "type": "git",
         "url": "https://github.com/talos-hq/talos-bar"
       },
@@ -363,16 +363,16 @@
     "talos-vox": {
       "flake": false,
       "locked": {
-        "lastModified": 1793531994,
-        "narHash": "sha256-VeFYqzxsx9b2PuFrvGEKMkuPPupKuF4kLZ12BbQMg9U=",
-        "ref": "feat/kernal-api-audio",
-        "rev": "8d631075fc0789b9f52f5c62c50c00855cc46aad",
-        "revCount": 1322,
+        "lastModified": 1796987911,
+        "narHash": "sha256-grwpHM3FbM+PqcuUK87pselfQBTcQ9e6UAZwEKSJwCE=",
+        "ref": "dev",
+        "rev": "08314565dd0c083630d62cc8318b0d44d681a1af",
+        "revCount": 1444,
         "type": "git",
         "url": "https://github.com/talos-hq/talos-vox"
       },
       "original": {
-        "ref": "feat/kernal-api-audio",
+        "ref": "dev",
         "type": "git",
         "url": "https://github.com/talos-hq/talos-vox"
       }

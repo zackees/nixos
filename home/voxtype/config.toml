@@ -110,6 +110,10 @@ paste_keys = "shift+insert"
 # Borrow the clipboard for insertion, then restore its previous content.
 restore_clipboard = true
 restore_clipboard_delay_ms = 200
+# Focus whatever window and UI element the mouse is hovering over before
+# pasting so dictations never land in a previously focused app or desktop.
+click_to_focus = true
+click_to_focus_delay_ms = 50
 # If switched back to type mode, pin the driver: the default tries wtype,
 # whose virtual keyboard protocol KWin does not implement. Voxtype's check
 # only verifies installation, so name ydotool explicitly for that mode.

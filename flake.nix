@@ -104,7 +104,7 @@
     # search popup). Source only: system/configuration.nix builds it through
     # the nixpkgs voxtype derivation so the CUDA/ONNX setup there carries over.
     talos-vox = {
-      url = "git+https://github.com/talos-hq/talos-vox?ref=feat/kernal-api-audio";
+      url = "git+https://github.com/talos-hq/talos-vox?ref=dev";
       flake = false;
     };
 
