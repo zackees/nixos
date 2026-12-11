@@ -412,7 +412,12 @@ let
     # sandboxed renderer then died at startup (SIGILL, "FATAL ... incorrect
     # permissions on /dev/shm") about once a second, the window stayed blank,
     # and because the GPU process never died the CPU fallback never fired.
-    exec = "systemd-run --user --scope --quiet -p CPUWeight=1000 ${hermesDesktop}/bin/hermes-desktop --ozone-platform=wayland --no-sandbox";
+    # Launch the live hermes-slim source checkout via linux-source-launch.mjs --
+    # the same checkout hermes-gateway.service runs -- so Desktop and Gateway
+    # always share one commit SHA, and KWin summons existing windows to the
+    # current virtual desktop. Use hermesBuildPkgs.electron to match the ABI of
+    # apps/desktop/build/native-deps. (zackees/nixos#66)
+    exec = "systemd-run --user --scope --quiet -p CPUWeight=1000 --setenv=HERMES_HOME=/home/niteris/dev/hermes --setenv=HERMES_DESKTOP_PYTHON=/home/niteris/dev/talos-hq/hermes-slim/.venv-desktop/bin/python ${pkgs.nodejs}/bin/node /home/niteris/dev/talos-hq/hermes-slim/apps/desktop/scripts/linux-source-launch.mjs ${hermesBuildPkgs.electron}/bin/electron --ozone-platform=wayland --no-sandbox";
     icon = "${hermesDesktop}/share/icons/hicolor/1024x1024/apps/hermes.png";
     categories = [ "Network" ];
     startupWMClass = "com.nousresearch.hermes";
@@ -3766,16 +3771,6 @@ in
     {
       imports = [ inputs.plasma-manager.homeModules.plasma-manager ];
       home.stateVersion = "26.05";
-      # The hermes-slim CLI looks for its gateway unit as
-      # ~/.config/systemd/user/hermes-gateway-<hash of HERMES_HOME>.service.
-      # Alias that name to systemd.user.services.hermes-gateway so `gateway
-      # restart/stop` (and the Desktop's stale-owner restart) go through
-      # systemd instead of spawning a detached duplicate gateway. Drop once
-      # talos-hq/hermes-slim#211 ships.
-      home.file.".config/systemd/user/hermes-gateway-518dd3db.service" = {
-        source = config.lib.file.mkOutOfStoreSymlink "/etc/systemd/user/hermes-gateway.service";
-        force = true;
-      };
       home.file.".local/share/plasma/plasmoids/org.niteris.media-launcher".source =
         launcherGroups.media-launcher;
       home.file.".local/share/plasma/plasmoids/org.niteris.dev-launcher".source =
