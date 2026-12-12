@@ -3708,6 +3708,16 @@ in
   #     $(nix eval --raw .#nixosConfigurations.nixos.pkgs.openssl_1_1)
   nixpkgs.config.permittedInsecurePackages = [ "openssl-1.1.1w" ];
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  # Without these the store only ever grew: 318 GB across 353 system
+  # generations before they were added (zackees/nixos#65). Same settings as
+  # hosts/dell-fsx3mn2. Generations newer than 14 days, and the booted and
+  # current ones, are kept, so a rollback target always survives.
+  nix.settings.auto-optimise-store = true;
+  nix.gc = {
+    automatic = true;
+    dates = "weekly";
+    options = "--delete-older-than 14d";
+  };
   # nix-daemon builds run in system.slice, out of reach of every user-side
   # weight, and used to compete with the desktop as an equal. SCHED_IDLE
   # plus a low weight keeps a rebuild from stuttering a call; on an idle
