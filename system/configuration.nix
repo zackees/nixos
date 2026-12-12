@@ -203,11 +203,11 @@ let
   # in an FHS sandbox where its bundled Qt libs resolve. The .deb upstream also
   # offers is unusable here (no dpkg) and the .tar.gz ships no Qt of its own.
   # Pinned by hash: bump url and hash together when the beta updates.
-  tmogVersion = "0.1.1";
+  tmogVersion = "1.1.1";
 
   tmogSrc = pkgs.fetchurl {
-    url = "https://tmog.org/downloads/TMOG-Task-Manager-Linux-x86_64.AppImage";
-    hash = "sha256-C68GRpfWdzKADWMVZEaX7BU7jlBqUXMwTIXzMLLb5tI=";
+    url = "https://tmog.org/downloads/TaskManagerOG-${tmogVersion}-x86_64.AppImage";
+    hash = "sha256-EqHy7WDCiwdJoT7q7EaW8kGkJftnFdnndHgHzmLTsTk=";
   };
 
   # Same AppImage, unpacked, so the Plasma launcher can reuse the upstream
