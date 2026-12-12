@@ -58,3 +58,6 @@ for f in "$HOME"/.config/environment.d/*.conf; do
   set +a
 done
 
+
+# soldr#4402 interim: one CARGO_HOME for every build on this host (remove once soldr ships #4408)
+export CARGO_HOME="$HOME/.cargo"

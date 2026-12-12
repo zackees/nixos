@@ -1,13 +1,12 @@
 [Annotations]
-annotationToolType=4
+annotationToolType=3
 freehandStrokeWidth=5
 highlighterStrokeColor=170,0,0
 highlighterStrokeWidth=10
-rectangleFillColor=255,0,0,0
 
 [ImageSave]
 imageCompressionQuality=95
-lastImageSaveLocation=file:///tmp/forge-render-safe-window.png
+lastImageSaveLocation=file:///home/niteris/.cache/agent-shots/tmog.png
 preferredImageFormat=jpeg
 translatedScreenshotsFolder=Screenshots
 
@@ -15,5 +14,5 @@ translatedScreenshotsFolder=Screenshots
 translatedScreencastsFolder=Screencasts
 
 [ViewerWindow]
-3 screens: Height=711
-3 screens: Width=949
+3 screens: Height=712
+3 screens: Width=1313

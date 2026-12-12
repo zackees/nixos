@@ -44,10 +44,13 @@
     },
     "codex": {
       "scope": "global"
+    },
+    "antigravity": {
+      "scope": "global"
     }
   },
   "launcher": {
-    "last_harness": "codex"
+    "last_harness": "claude"
   },
   "shell": {
     "disable_powershell": false

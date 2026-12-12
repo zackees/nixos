@@ -2,7 +2,7 @@
   "env": {
     "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP": "1"
   },
-  "model": "opus",
+  "model": "fable",
   "hooks": {
     "Notification": [
       {
@@ -30,8 +30,8 @@
       "effortLevel": "low"
     },
     "claude-opus-5-5": {
-      "effortLevel": "low",
-      "autoCompactWindow": 400000
+      "effortLevel": "medium",
+      "autoCompactWindow": "auto"
     },
     "claude-sonnet-5-5": {
       "effortLevel": "medium"
@@ -47,6 +47,9 @@
     },
     "deepseek/deepseek-v4.1-flash": {
       "effortLevel": "medium"
+    },
+    "claude-fable-5-2": {
+      "autoCompactWindow": "auto"
     }
   },
   "tui": "fullscreen",
