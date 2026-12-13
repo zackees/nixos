@@ -4228,13 +4228,12 @@ in
                 };
               }
 
-              # The glanceable strip: total CPU, memory, disk fill.
-              # Total, not per-core: the per-core widget (systemmonitor.cpucore)
-              # was fine on the 16-thread 3700X but on the 128-thread
-              # Threadripper 3990X it draws 128 live bar series, pinned
-              # plasmashell's main thread at 100% and froze the shell
-              # (2026-12-13). TMOG (next icon) has the per-core view.
-              "org.kde.plasma.systemmonitor.cpu"
+              # The glanceable strip: memory, disk fill. No CPU widget: the
+              # per-core one (systemmonitor.cpucore) was fine on the
+              # 16-thread 3700X, but on the 128-thread Threadripper 3990X it
+              # drew 128 live bar series, pinned plasmashell's main thread at
+              # 100% and froze the shell (2026-12-13). Removed at the user's
+              # request; TMOG (next icon) has the per-core view.
               "org.kde.plasma.systemmonitor.memory"
               "org.kde.plasma.systemmonitor.diskusage"
 
