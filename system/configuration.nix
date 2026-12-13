@@ -56,9 +56,12 @@ let
   #   3060 + 2080 Ti        -> UUID picks the 3060, not the ML card
   #   2080 Ti alone         -> no UUID match, but it is the only NVIDIA GPU,
   #                            so alias it rather than leave no desktop
-  #   two cards, no match   -> refuse to guess; KWin then fails with a clear
-  #                            message instead of silently rendering on the
-  #                            wrong GPU (or falling back to software Mesa)
+  #   two cards, no match   -> guess, and log the guess loudly: a card with
+  #                            a monitor attached that is not the ML GPU
+  #                            first, then any non-ML card. Refusing here
+  #                            left the machine with no login screen at all
+  #                            (2026-12-13: the 3060 moved to bus 4e and an
+  #                            upper/lower-case slot mismatch hid it).
   #   no NVIDIA at all      -> exactly one DRM card is aliased as-is, with
   #                            the bound driver logged, so a nouveau fallback
   #                            is visible in the journal rather than silent
@@ -111,7 +114,11 @@ let
       render=""
       if [ -n "$slot" ]; then
         # nvidia-smi pads the PCI domain (00000000:07:00.0); sysfs does not.
+        # nvidia-smi also prints hex in upper case (4E:00.0) while sysfs
+        # uses lower case (4e:00.0); without folding, any bus number with a
+        # hex letter never matches and the two-GPU layout gets no desktop.
         pci="''${slot#*:}"
+        pci="''${pci,,}"
         card="$(node_for card "$pci" || true)"
         render="$(node_for renderD "$pci" || true)"
       fi
@@ -128,20 +135,71 @@ let
       done
       count="$(printf '%s' "$cards" | grep -c . || true)"
 
-      if [ -z "$card" ] || [ -z "$render" ]; then
-        echo "desktop-gpu-alias: no DRM node matched $want (slot: ''${slot:-unknown}); $count DRM card(s) present" >&2
-        if [ "$count" -ne 1 ]; then
-          echo "desktop-gpu-alias: refusing to guess which card is the desktop GPU; ''${dri}/desktop-gpu* left alone" >&2
-          exit 1
-        fi
-        card="''${cards%$'\n'}"
+      # Render node sharing a PCI function with card $1.
+      render_for() {
+        local n
         for n in /sys/class/drm/renderD[0-9]*; do
-          [ "$(readlink -f "$n/device")" = "$(readlink -f "$card/device")" ] || continue
-          render="$n"
-          break
+          [ -e "$n/device" ] || continue
+          if [ "$(readlink -f "$n/device")" = "$(readlink -f "$1/device")" ]; then
+            echo "$n"; return 0
+          fi
         done
+        return 1
+      }
+
+      # True when card $1 has a monitor plugged into any of its outputs.
+      has_monitor() {
+        local c
+        for c in "$1"-*/status; do
+          [ -r "$c" ] || continue
+          if [ "$(cat "$c")" = connected ]; then return 0; fi
+        done
+        return 1
+      }
+
+      if [ -z "$card" ] || [ -z "$render" ]; then
+        echo "desktop-gpu-alias: no DRM node matched $want (slot: ''${slot:-unknown}); $count DRM card(s) present; guessing" >&2
+        [ "$count" -gt 0 ] || { echo "desktop-gpu-alias: no DRM cards at all; nothing to alias" >&2; exit 1; }
+
+        # A wrong guess still gives a desktop; no alias gives none. So
+        # always pick something, and say in the journal what was picked:
+        #   1. a card with a monitor attached that is not the ML GPU
+        #   2. any card that is not the ML GPU
+        #   3. a card with a monitor attached (even the ML GPU)
+        #   4. the first card
+        ml=""
+        mlslot="$(printf '%s\n' "$gpus" | awk -v m='${modelGpuUuid}' '$1 == m { print $2; exit }')"
+        if [ -n "$mlslot" ]; then
+          mlpci="''${mlslot#*:}"
+          ml="$(node_for card "''${mlpci,,}" || true)"
+        fi
+
+        card=""
+        reason=""
+        while IFS= read -r c; do
+          [ -n "$c" ] || continue
+          if [ "$c" != "$ml" ] && has_monitor "$c"; then card="$c"; reason="monitor attached, not the ML GPU"; break; fi
+        done <<< "$cards"
+        if [ -z "$card" ]; then
+          while IFS= read -r c; do
+            [ -n "$c" ] || continue
+            if [ "$c" != "$ml" ]; then card="$c"; reason="not the ML GPU"; break; fi
+          done <<< "$cards"
+        fi
+        if [ -z "$card" ]; then
+          while IFS= read -r c; do
+            [ -n "$c" ] || continue
+            if has_monitor "$c"; then card="$c"; reason="monitor attached"; break; fi
+          done <<< "$cards"
+        fi
+        if [ -z "$card" ]; then
+          card="$(printf '%s' "$cards" | awk 'NF { print; exit }')"
+          reason="first DRM card"
+        fi
+
+        render="$(render_for "$card" || true)"
         [ -n "$render" ] || { echo "desktop-gpu-alias: $card has no render node" >&2; exit 1; }
-        echo "desktop-gpu-alias: single DRM card, aliasing it (driver: $(basename "$(readlink -f "$card/device/driver")"))"
+        echo "desktop-gpu-alias: GUESSED $(basename "$card") at $(basename "$(readlink -f "$card/device")") ($reason; driver: $(basename "$(readlink -f "$card/device/driver")")). Update desktopGpuUuid if this is a new card." >&2
       fi
 
       ln -sfn "$(basename "$card")" "$dri/desktop-gpu"
