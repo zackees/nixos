@@ -1090,6 +1090,7 @@ in
       ./hardware-configuration.nix
       ./calendar.nix
       ./tasks.nix
+      ./cpu-heatmap.nix
       ./aux-screens-sticky.nix
       ./desktop-history.nix
       ./zoom-screen.nix
@@ -4228,12 +4229,8 @@ in
                 };
               }
 
-              # The glanceable strip: memory, disk fill. No CPU widget: the
-              # per-core one (systemmonitor.cpucore) was fine on the
-              # 16-thread 3700X, but on the 128-thread Threadripper 3990X it
-              # drew 128 live bar series, pinned plasmashell's main thread at
-              # 100% and froze the shell (2026-12-13). Removed at the user's
-              # request; TMOG (next icon) has the per-core view.
+              # One asynchronous image for all physical cores, rendered out of process.
+              "org.niteris.cpu-heatmap"
               "org.kde.plasma.systemmonitor.memory"
               "org.kde.plasma.systemmonitor.diskusage"
 

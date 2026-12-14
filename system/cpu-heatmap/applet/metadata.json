@@ -1,0 +1,11 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Id": "org.niteris.cpu-heatmap",
+    "Name": "CPU Core Heatmap",
+    "Description": "An 8×8 overview of physical CPU core utilization",
+    "Icon": "utilities-system-monitor",
+    "Category": "System Information",
+    "Version": "1.0"
+  }
+}
