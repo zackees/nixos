@@ -20,26 +20,20 @@ if [ -n "$KITTY_PID" ] && [ "$(ps -o ni= -p $$ 2>/dev/null)" -lt 0 ] 2>/dev/null
   renice -n 0 -p $$ >/dev/null 2>&1
 fi
 
-# clud is pip-managed in ~/.venv (see scripts/03-apply-home.sh): `clud` on
-# PATH is the venv binary. No uvx alias -- the uv-tool clud was removed so a
-# stale second binary can never shadow pip's.
-
-# `update` upgrades CLI tools: `update soldr` (uv-managed), `update clud`
-# (pip-managed), or bare `update` for everything.
+# Keep a single pip installation of soldr and clud in the user venv.
+# Other tools managed by uv must be named explicitly.
 update() {
   if [ "$#" -eq 0 ]; then
-    uv tool upgrade --all
-    "$HOME/.venv/bin/pip" install -U clud
-  else
-    local tool
-    for tool in "$@"; do
-      if [ "$tool" = "clud" ]; then
-        "$HOME/.venv/bin/pip" install -U clud
-      else
-        uv tool upgrade "$tool"
-      fi
-    done
+    set -- soldr clud
   fi
+  local tool
+  for tool in "$@"; do
+    case "${tool,,}" in
+      soldr|clud) "$HOME/.venv/bin/pip" install --upgrade "${tool,,}" || return ;;
+      ""|-*|*[!a-z0-9_.-]*) printf 'update expects tool names, got %s\n' "$tool" >&2; return 2 ;;
+      *) uv tool upgrade -- "$tool" || return ;;
+    esac
+  done
 }
 . "$HOME/.cargo/env"
 # >>> Photon CLI >>>
