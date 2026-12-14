@@ -40,6 +40,11 @@ For system changes, verify with `nixos-rebuild build --flake .#nixos` before
 activating with `sudo -A nixos-rebuild switch --flake .#nixos`. Honor an explicit
 request for diagnosis only, a draft, or no activation or push.
 
+**Host CLI updates.** Install or upgrade Soldr only with
+`"$HOME/.venv/bin/pip" install --upgrade soldr`. Never install or upgrade
+Soldr through uv tools. Do not run blanket `uv tool upgrade` commands on
+this host. Only upgrade another uv-managed tool when explicitly requested.
+
 **Python runs through `uv`, always.** A script this repo ships declares its
 dependencies inline (PEP 723 `# /// script` block) and is launched with
 `uv run --python-preference only-managed --script`, with `pkgs.uv` in the
