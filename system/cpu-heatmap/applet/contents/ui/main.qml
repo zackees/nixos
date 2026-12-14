@@ -7,7 +7,7 @@ import org.kde.plasma.plasmoid
 PlasmoidItem {
     id: root
     preferredRepresentation: fullRepresentation
-    toolTipMainText: "CPU cores"
+    toolTipMainText: "CPU usage and cores"
     toolTipSubText: "Dark → cyan → amber → red as load rises. Click to open Task Manager."
 
     Plasma5Support.DataSource {
@@ -20,23 +20,23 @@ PlasmoidItem {
     }
 
     fullRepresentation: MouseArea {
-        implicitWidth: 48
+        implicitWidth: 88
         implicitHeight: 40
-        Layout.minimumWidth: 48
-        Layout.preferredWidth: 48
-        Layout.maximumWidth: 48
+        Layout.minimumWidth: 88
+        Layout.preferredWidth: 88
+        Layout.maximumWidth: 88
         onClicked: launcher.connectSource(
             "/run/current-system/sw/bin/kioclient exec /run/current-system/sw/share/applications/com.tmog.taskmanager.desktop")
 
         Image {
             id: heatmap
             anchors.centerIn: parent
-            width: Math.min(40, parent.height)
-            height: width
+            height: Math.min(40, parent.height)
+            width: height * 2
             asynchronous: true
             cache: false
             retainWhileLoading: true
-            smooth: false
+            smooth: true
             property double revision: Date.now()
             source: StandardPaths.writableLocation(StandardPaths.RuntimeLocation)
                 + "/cpu-heatmap/frame.png?" + revision

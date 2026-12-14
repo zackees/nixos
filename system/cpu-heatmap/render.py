@@ -1,21 +1,24 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = []
+# dependencies = ["pillow==12.3.0"]
 # ///
-"""Sample logical CPUs and publish one 2× panel image of physical-core load."""
+"""Sample logical CPUs and publish one 2× panel image of total and physical-core load."""
 
 import os
 from pathlib import Path
-import struct
 import sys
 import time
-import zlib
+
+from PIL import Image, ImageDraw, ImageFont
 
 GRID = 8
 CELL = 10
 SIZE = GRID * CELL
-GUTTER = bytes((18, 22, 29))
-MISSING = bytes((30, 36, 46))
+BAR_WIDTH = 72
+GAP = 8
+GUTTER = (18, 22, 29)
+MISSING = (30, 36, 46)
+LABEL_FONT = ImageFont.load_default(size=22)
 PALETTE = (
     (24, 43, 59),
     (24, 151, 195),
@@ -68,37 +71,35 @@ def color(load):
     position = load * (len(PALETTE) - 1)
     index = min(int(position), len(PALETTE) - 2)
     weight = position - index
-    return bytes(
+    return tuple(
         round(start + (end - start) * weight)
         for start, end in zip(PALETTE[index], PALETTE[index + 1], strict=True)
     )
 
 
-def chunk(kind, data):
-    return (
-        struct.pack(">I", len(data))
-        + kind
-        + data
-        + struct.pack(">I", zlib.crc32(kind + data))
-    )
+def frame(loads, overall):
+    grid_left = BAR_WIDTH + GAP
+    image = Image.new("RGB", (grid_left + SIZE, SIZE), GUTTER)
+    draw = ImageDraw.Draw(image)
+    for index in range(GRID * GRID):
+        row, column = divmod(index, GRID)
+        x = grid_left + column * CELL
+        y = row * CELL
+        shade = color(loads[index]) if index < len(loads) else MISSING
+        draw.rectangle((x, y, x + CELL - 3, y + CELL - 3), fill=shade)
 
-
-def frame(loads):
-    colors = [color(load) for load in loads[: GRID * GRID]]
-    colors.extend([MISSING] * (GRID * GRID - len(colors)))
-    rows = []
-    for offset in range(0, len(colors), GRID):
-        row = b"\0" + b"".join(
-            shade * (CELL - 2) + GUTTER * 2 for shade in colors[offset : offset + GRID]
-        )
-        rows.extend([row] * (CELL - 2))
-        rows.extend([b"\0" + GUTTER * SIZE] * 2)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", SIZE, SIZE, 8, 2, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(b"".join(rows)))
-        + chunk(b"IEND", b"")
+    draw.rectangle((0, 0, BAR_WIDTH - 1, SIZE - 1), fill=PALETTE[0])
+    label = "—"
+    if overall is not None:
+        label = f"{overall:.0%}"
+        filled = round(overall * SIZE)
+        if filled:
+            draw.rectangle((0, SIZE - filled, BAR_WIDTH - 1, SIZE - 1), fill=PALETTE[1])
+    draw.text(
+        (BAR_WIDTH // 2, SIZE // 2), label, anchor="mm", font=LABEL_FONT,
+        fill="white", stroke_width=2, stroke_fill=GUTTER,
     )
+    return image
 
 
 def main():
@@ -111,7 +112,9 @@ def main():
         after = sample()
         if before.keys() != after.keys():
             groups = topology(after)
-        pending.write_bytes(frame([utilization(group, before, after) for group in groups]))
+        loads = [utilization(group, before, after) for group in groups]
+        overall = utilization(after.keys(), before, after)
+        frame(loads, overall).save(pending, format="PNG")
         os.replace(pending, destination)
         before = after
 
