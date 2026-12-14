@@ -6,7 +6,7 @@ import org.kde.plasma.plasmoid
 
 PlasmoidItem {
     id: root
-    preferredRepresentation: compactRepresentation
+    preferredRepresentation: fullRepresentation
     toolTipMainText: "CPU cores"
     toolTipSubText: "Dark → cyan → amber → red as load rises. Click to open Task Manager."
 
@@ -19,7 +19,9 @@ PlasmoidItem {
         }
     }
 
-    compactRepresentation: MouseArea {
+    fullRepresentation: MouseArea {
+        implicitWidth: 48
+        implicitHeight: 40
         Layout.minimumWidth: 48
         Layout.preferredWidth: 48
         Layout.maximumWidth: 48

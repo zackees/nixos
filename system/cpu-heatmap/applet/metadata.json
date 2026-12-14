@@ -1,5 +1,6 @@
 {
   "KPackageStructure": "Plasma/Applet",
+  "X-Plasma-API-Minimum-Version": "6.0",
   "KPlugin": {
     "Id": "org.niteris.cpu-heatmap",
     "Name": "CPU Core Heatmap",
