@@ -115,6 +115,8 @@ restore_clipboard_delay_ms = 200
 click_to_focus = true
 click_to_focus_method = "activate"
 click_to_focus_delay_ms = 50
+# KWin activates the OS window. Select the split within Kitty before Shift+Insert.
+pre_output_command = "/home/niteris/.nix-profile/bin/uv run --quiet --python-preference only-managed --script /home/niteris/.local/libexec/voxtype-focus/focus_pane.py"
 # If switched back to type mode, pin the driver: the default tries wtype,
 # whose virtual keyboard protocol KWin does not implement. Voxtype's check
 # only verifies installation, so name ydotool explicitly for that mode.
