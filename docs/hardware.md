@@ -9,22 +9,29 @@ replacement parts and sanity-checking a restore. Nothing reads it at runtime.
     hostname        nixos
     NixOS           26.05.20260829.c5c4a43
     kernel          6.18.48
-    CPU             AMD Ryzen 7 3700X 8-Core Processor (16 threads)
-    memory          125Gi
+    CPU             AMD Ryzen Threadripper 3990X 64-Core Processor (128 threads)
+    memory          251Gi
 
 ## Block devices
 
 ```
-NAME        SIZE FSTYPE LABEL UUID                                 MOUNTPOINT
-nvme0n1     1.8T                                                   
-├─nvme0n1p1   2G vfat         866F-1102                            /boot
-└─nvme0n1p2 1.8T ext4   root  ea0caf0b-ae20-413c-bb57-22a9bdc5719e /
+NAME          SIZE FSTYPE LABEL           UUID                                 MOUNTPOINT
+sda         931.5G                                                             
+├─sda1         50M ntfs   System Reserved C7C0D431375DBADC                     
+├─sda2        931G ntfs                   F03CCA193CC9DB2C                     
+└─sda3        499M ntfs                   0313E9927EEEBDAC                     
+sdb             0B                                                             
+sr0          1024M                                                             
+nvme1n1       1.8T                                                             
+├─nvme1n1p1     2G vfat                   866F-1102                            /boot
+└─nvme1n1p2   1.8T ext4   root            ea0caf0b-ae20-413c-bb57-22a9bdc5719e /
+nvme0n1     953.9G                                                             
 ```
 
 ## Filesystems in use
 
-    /dev/nvme0n1p1: UUID="866F-1102" BLOCK_SIZE="512" TYPE="vfat" PARTUUID="17953ae8-d528-474b-a66b-35f8085b3779"
-    /dev/nvme0n1p2: LABEL="root" UUID="ea0caf0b-ae20-413c-bb57-22a9bdc5719e" BLOCK_SIZE="4096" TYPE="ext4" PARTLABEL="root" PARTUUID="ef4e7f82-f668-42af-9d41-970acffc67e2"
+    /dev/nvme1n1p2: LABEL="root" UUID="ea0caf0b-ae20-413c-bb57-22a9bdc5719e" BLOCK_SIZE="4096" TYPE="ext4" PARTLABEL="root" PARTUUID="ef4e7f82-f668-42af-9d41-970acffc67e2"
+    /dev/nvme1n1p1: UUID="866F-1102" BLOCK_SIZE="512" TYPE="vfat" PARTUUID="17953ae8-d528-474b-a66b-35f8085b3779"
 
 ## Displays
 
@@ -37,12 +44,10 @@ nvme0n1     1.8T
 
     38	obs_mic	PipeWire	float32le 2ch 48000Hz	SUSPENDED
     39	obs_mix.monitor	PipeWire	float32le 2ch 48000Hz	SUSPENDED
-    72	alsa_input.usb-Elgato_Cam_Link_4K_0005C96983000-03.analog-stereo	PipeWire	s16le 2ch 48000Hz	SUSPENDED
-    80	alsa_input.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Mic2__source	PipeWire	float32le 1ch 48000Hz	SUSPENDED
-    82	alsa_input.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Mic1__source	PipeWire	float32le 1ch 48000Hz	SUSPENDED
-    84	alsa_output.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Line__sink.monitor	PipeWire	s32le 2ch 48000Hz	RUNNING
-    86	alsa_output.usb-Elgato_Systems_Elgato_Wave_3_BS38J1A03981-00.analog-stereo.monitor	PipeWire	s24le 2ch 48000Hz	SUSPENDED
-    87	alsa_input.usb-Elgato_Systems_Elgato_Wave_3_BS38J1A03981-00.mono-fallback	PipeWire	s24le 1ch 48000Hz	SUSPENDED
-    88	alsa_output.pci-0000_09_00.4.iec958-stereo.monitor	PipeWire	s32le 2ch 48000Hz	SUSPENDED
-    89	alsa_input.pci-0000_09_00.4.analog-stereo	PipeWire	s32le 2ch 48000Hz	SUSPENDED
-    53802	alsa_output.pci-0000_06_00.1.hdmi-stereo.monitor	PipeWire	s32le 2ch 48000Hz	SUSPENDED
+    75	alsa_input.usb-Elgato_Cam_Link_4K_0005C96983000-03.analog-stereo	PipeWire	s16le 2ch 48000Hz	SUSPENDED
+    76	alsa_output.usb-Elgato_Systems_Elgato_Wave_3_BS38J1A03981-00.analog-stereo.monitor	PipeWire	s24le 2ch 48000Hz	SUSPENDED
+    77	alsa_input.usb-Elgato_Systems_Elgato_Wave_3_BS38J1A03981-00.mono-fallback	PipeWire	s24le 1ch 48000Hz	SUSPENDED
+    80	alsa_output.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Line__sink.monitor	PipeWire	s32le 2ch 48000Hz	RUNNING
+    82	alsa_input.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Mic2__source	PipeWire	float32le 1ch 48000Hz	SUSPENDED
+    84	alsa_input.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Mic1__source	PipeWire	float32le 1ch 48000Hz	SUSPENDED
+    228	alsa_output.pci-0000_01_00.1.hdmi-stereo.monitor	PipeWire	s32le 2ch 48000Hz	SUSPENDED

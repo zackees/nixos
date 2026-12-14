@@ -6,7 +6,7 @@ highlighterStrokeWidth=10
 
 [ImageSave]
 imageCompressionQuality=95
-lastImageSaveLocation=file:///home/niteris/.cache/agent-shots/tmog.png
+lastImageSaveLocation=file:///tmp/nixos-cpu-bar-live.png
 preferredImageFormat=jpeg
 translatedScreenshotsFolder=Screenshots
 

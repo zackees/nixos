@@ -136,6 +136,7 @@
                 "hdrIccProfilePath": "",
                 "highDynamicRange": false,
                 "iccProfilePath": "",
+                "maxBitsPerColor": 0,
                 "mode": {
                     "flags": 1,
                     "height": 1440,
@@ -186,7 +187,6 @@
                 "hdrIccProfilePath": "",
                 "highDynamicRange": false,
                 "iccProfilePath": "",
-                "maxBitsPerColor": 0,
                 "mode": {
                     "flags": 1,
                     "height": 1440,
@@ -226,8 +226,8 @@
                         "enabled": true,
                         "outputIndex": 1,
                         "position": {
-                            "x": 0,
-                            "y": 0
+                            "x": 150,
+                            "y": 823
                         },
                         "priority": 2,
                         "replicationSource": ""
@@ -237,7 +237,7 @@
                         "outputIndex": 2,
                         "position": {
                             "x": 0,
-                            "y": 823
+                            "y": 0
                         },
                         "priority": 3,
                         "replicationSource": ""
@@ -390,6 +390,31 @@
                             "y": 0
                         },
                         "priority": 1,
+                        "replicationSource": ""
+                    }
+                ]
+            },
+            {
+                "lidClosed": false,
+                "outputs": [
+                    {
+                        "enabled": true,
+                        "outputIndex": 0,
+                        "position": {
+                            "x": 1463,
+                            "y": 0
+                        },
+                        "priority": 1,
+                        "replicationSource": ""
+                    },
+                    {
+                        "enabled": true,
+                        "outputIndex": 2,
+                        "position": {
+                            "x": 0,
+                            "y": 0
+                        },
+                        "priority": 2,
                         "replicationSource": ""
                     }
                 ]
