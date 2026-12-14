@@ -24,7 +24,7 @@ PlasmoidItem {
         Layout.preferredWidth: 48
         Layout.maximumWidth: 48
         onClicked: launcher.connectSource(
-            "kioclient exec /run/current-system/sw/share/applications/com.tmog.taskmanager.desktop")
+            "/run/current-system/sw/bin/kioclient exec /run/current-system/sw/share/applications/com.tmog.taskmanager.desktop")
 
         Image {
             id: heatmap
@@ -36,7 +36,7 @@ PlasmoidItem {
             retainWhileLoading: true
             smooth: false
             property double revision: Date.now()
-            source: "file://" + StandardPaths.writableLocation(StandardPaths.RuntimeLocation)
+            source: StandardPaths.writableLocation(StandardPaths.RuntimeLocation)
                 + "/cpu-heatmap/frame.png?" + revision
 
             Timer {
