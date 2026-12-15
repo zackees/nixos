@@ -6,6 +6,11 @@ let
   goRunner = pkgs.runCommand "go-runner" { } ''
     install -Dm644 ${./go-runner/runner.py} $out/share/go-runner/runner.py
   '';
+  # Isolate UV_CACHE_DIR so this always-on daemon never pins ~/.cache/uv/.lock (#77).
+  goRunnerBin = pkgs.writeShellScriptBin "go-runner" ''
+    export UV_CACHE_DIR="''${UV_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/go-runner/uv-cache}"
+    exec ${pkgs.uv}/bin/uv run --quiet --python-preference only-managed --script ${goRunner}/share/go-runner/runner.py "$@"
+  '';
 in {
   systemd.user.services.go-runner = {
     description = "KRunner plugin: go/* links and the tiling editor";
@@ -14,7 +19,8 @@ in {
     after = [ "graphical-session.target" ];
     path = [ pkgs.uv pkgs.kdePackages.qttools ];
     serviceConfig = {
-      ExecStart = "${pkgs.uv}/bin/uv run --quiet --python-preference only-managed --script ${goRunner}/share/go-runner/runner.py";
+      ExecStart = "${goRunnerBin}/bin/go-runner";
+      CacheDirectory = "go-runner";
       Restart = "always";
       RestartSec = 2;
     };

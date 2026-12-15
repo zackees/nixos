@@ -1078,6 +1078,8 @@ let
   # pyproject.toml that happens to sit in the caller's cwd. Costs ~30 ms warm,
   # against the ~200 ms of the bare-python path this replaces.
   voxtypeDucking = pkgs.writeShellScriptBin "voxtype-ducking" ''
+    # Isolate UV_CACHE_DIR so this always-on daemon never pins ~/.cache/uv/.lock (#77).
+    export UV_CACHE_DIR="''${UV_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/voxtype-ducking/uv-cache}"
     exec ${pkgs.uv}/bin/uv run --no-project --quiet \
       --python-preference only-managed --script ${./voxtype-ducking.py} "$@"
   '';
@@ -1103,6 +1105,7 @@ in
       ./chromium-cdp.nix
       ./rustdesk.nix
       ./priority-guard.nix
+      ./build-storage-gc.nix
       ./nautilus.nix
       ./lastpass.nix
       ./dorion.nix

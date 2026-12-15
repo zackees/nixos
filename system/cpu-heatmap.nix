@@ -4,6 +4,8 @@ let
     name = "cpu-heatmap";
     runtimeInputs = [ pkgs.uv ];
     text = ''
+      # Isolate UV_CACHE_DIR so this always-on daemon never pins ~/.cache/uv/.lock (#77).
+      export UV_CACHE_DIR="''${UV_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/cpu-heatmap/uv-cache}"
       exec uv run --quiet --python-preference only-managed --script ${./cpu-heatmap/render.py} "$@"
     '';
   };
