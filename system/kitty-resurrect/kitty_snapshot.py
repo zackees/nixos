@@ -24,7 +24,7 @@ FOCUS_INTERVAL = 0.5
 UNSERIALIZE = "kitty-unserialize-data="
 
 
-def continue_agent(command):
+def continue_agent(command, resurrect_token=None):
     """An agent re-run verbatim starts a fresh conversation; continue instead.
 
     kitty stores the command as a string when it came from shell integration
@@ -41,11 +41,40 @@ def continue_agent(command):
         return command
     name = os.path.basename(words[0])
     if name == "clud":
-        # `-c 0` picks the newest session in this directory straight away;
-        # bare -c opens a picker, which a restore cannot answer. The harness
-        # flag stays, so a codex pane continues a codex session.
-        harness = [w for w in words[1:] if w in ("--codex", "--gemini", "--opencode", "--claude")]
-        words = [words[0]] + harness + ["-c", "0"]
+        # Preserve an explicit --resurrect-token (talos-hq/clud#3286) or the
+        # live CLUD_RESURRECT_TOKEN observed by kitty-worker so each pane
+        # restores 1:1 to its DB-bound session instead of colliding on `-c 0`.
+        token_flags = []
+        harness = []
+        i = 1
+        while i < len(words):
+            w = words[i]
+            if w == "--resurrect-token" and i + 1 < len(words):
+                token_flags = [w, words[i + 1]]
+                i += 2
+                continue
+            if w.startswith("--resurrect-token="):
+                token_flags = [w]
+                i += 1
+                continue
+            if w in ("--codex", "--gemini", "--opencode", "--claude", "--antigravity", "--agy"):
+                harness.append(w)
+            elif w == "--harness" and i + 1 < len(words):
+                harness.extend([w, words[i + 1]])
+                i += 2
+                continue
+            elif w.startswith("--harness="):
+                harness.append(w)
+            i += 1
+        if not token_flags and resurrect_token:
+            token_flags = ["--resurrect-token", str(resurrect_token)]
+        if token_flags:
+            words = [words[0]] + harness + token_flags
+        else:
+            # `-c 0` picks the newest session in this directory straight away;
+            # bare -c opens a picker, which a restore cannot answer. The harness
+            # flag stays, so a codex/claude/agy pane continues the right harness.
+            words = [words[0]] + harness + ["-c", "0"]
     elif name == "claude":
         words = [words[0], "--continue"]
     elif name == "codex":
@@ -66,11 +95,12 @@ def unquote(word):
                    for a, b, c, d in PIECE.findall(word))
 
 
-def continue_agents(lines):
+def continue_agents(lines, pane_tokens=None):
     # Only the unserialize word is touched. shlex.split over the whole line --
     # which carries kitty's per-pane JSON, ~20 KB -- cost 82 ms of kitty's
     # main thread per snapshot on an idle machine and 80-91 ms stalls every
     # 5 s (perf + py-spy, 2026-10-26).
+    tokens = pane_tokens or {}
     out = []
     for line in lines:
         at = line.find(UNSERIALIZE) if line.startswith("launch ") else -1
@@ -81,13 +111,31 @@ def continue_agents(lines):
                 word = unquote(m.group(0))
                 data = json.loads(word[len(UNSERIALIZE):])
                 if data.get("cmd_at_shell_startup"):
-                    data["cmd_at_shell_startup"] = continue_agent(data["cmd_at_shell_startup"])
+                    tok = tokens.get(data.get("id"))
+                    data["cmd_at_shell_startup"] = continue_agent(
+                        data["cmd_at_shell_startup"], resurrect_token=tok
+                    )
                     line = (line[:begin] + shlex.quote(UNSERIALIZE + json.dumps(data))
                             + line[m.end():])
             except Exception:
                 pass  # An unrecognised line is saved as kitty wrote it.
         out.append(line)
     return out
+
+
+def pane_resurrect_token(window, worker):
+    """Live CLUD_RESURRECT_TOKEN for `window` from kitty-worker's cache, or None."""
+    try:
+        pgid = os.tcgetpgrp(window.child.child_fd)
+    except (OSError, TypeError, AttributeError):
+        pgid = -1
+    if pgid > 0:
+        pids = worker.groups.get(pgid) or [pgid]
+        for pid in reversed(pids):
+            tok = (worker.procs.get(pid) or {}).get("resurrect_token")
+            if tok:
+                return tok
+    return None
 
 
 def install():
@@ -119,6 +167,18 @@ def install():
             worker = getattr(boss, "kitty_worker", None)
             if worker is None:
                 return
+            # Collect per-pane CLUD_RESURRECT_TOKENs before serializing so kitty
+            # also persists `--var=clud_resurrect=<tok>` in window metadata.
+            pane_tokens = {}
+            for _os_id, manager in list(boss.os_window_map.items()):
+                for tab in manager.tabs:
+                    for w in tab.windows:
+                        tok = pane_resurrect_token(w, worker)
+                        if tok:
+                            w.user_vars["clud_resurrect"] = tok
+                            pane_tokens[w.id] = tok
+                        elif w.user_vars.get("clud_resurrect"):
+                            pane_tokens[w.id] = w.user_vars["clud_resurrect"]
             # Each pane's foreground process comes from kitty-worker's last
             # reply. Left to itself kitty scans all of /proc per pane -- ~1.3 s
             # of this thread per snapshot under a build (py-spy, 2026-10-25).
@@ -132,7 +192,7 @@ def install():
                 active = manager.active_window
                 title = get_os_window_title(os_id) or (active.title if active else "")
                 windows.append(dict(id=os_id, title=title,
-                                    session="\n".join(continue_agents(lines)) + "\n"))
+                                    session="\n".join(continue_agents(lines, pane_tokens)) + "\n"))
             # An empty map is kitty shutting down, not the state to restore.
             if not windows or windows == last["windows"]:
                 return

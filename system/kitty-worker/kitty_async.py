@@ -55,7 +55,8 @@ SPEC = rps.ServiceSpec(
 class Client:
     def __init__(self, boss, service=None):
         self.boss = boss
-        self.procs = {}       # pid -> {cmdline, cwd, exe}, from the last reply
+        self.procs = {}       # pid -> {cmdline, cwd, exe, resurrect_token?}, from the last reply
+        self.groups = {}      # pgid -> [pids in pgid], from the last reply
         self.branches = {}    # dir -> branch
         self.remotes = {}     # dir -> origin's https URL
         self.files = {}       # path -> text (None: missing), from read()
@@ -99,6 +100,7 @@ class Client:
 
     def _on_panes(self, msg):
         self.procs = {int(k): v for k, v in msg.get("procs", {}).items()}
+        self.groups = {int(k): v for k, v in msg.get("groups", {}).items()}
         self.branches.update(msg.get("branches", {}))
         self.remotes.update(msg.get("remotes", {}))
         if len(self.branches) > 256:
@@ -152,6 +154,7 @@ class Client:
         """
         import kitty.child as kc
         procs = self.procs
+        groups = self.groups
 
         def field(pid, key):
             info = procs.get(pid)
@@ -159,17 +162,23 @@ class Client:
                 raise OSError(f"kitty-worker has no {key} for {pid}")
             return info[key]
 
-        class LeaderMap(dict):
+        def members(pgid):
+            pids = groups.get(pgid)
+            if pids:
+                return pids
+            return [pgid] if pgid in procs else []
+
+        class GroupMap(dict):
             def __missing__(self, pgid):
-                return [pgid] if pgid in procs else []
+                return members(pgid)
 
         swap = {
             "cmdline_of_pid": lambda pid: field(pid, "cmdline"),
             "cwd_of_process": lambda pid: field(pid, "cwd"),
             "abspath_of_exe": lambda pid: field(pid, "exe"),
             "environ_of_process": lambda pid: field(pid, "environ"),
-            "process_group_map": LeaderMap,
-            "processes_in_group": lambda pgid: [pgid] if pgid in procs else [],
+            "process_group_map": GroupMap,
+            "processes_in_group": members,
         }
         saved = {k: getattr(kc, k) for k in swap if hasattr(kc, k)}
         for k in saved:
@@ -203,6 +212,7 @@ def install():
     if old is not None:
         # Keep what is known across a reload; listeners re-register themselves.
         client.procs, client.branches, client.files = old.procs, old.branches, old.files
+        client.groups = getattr(old, "groups", {})
         client.remotes = getattr(old, "remotes", {})
         if service is not None:
             client.pending = old.pending

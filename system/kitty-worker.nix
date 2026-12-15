@@ -38,6 +38,7 @@ let
   ];
   kittyWorker = pkgs.runCommand "kitty-worker" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     python3 -I ${./kitty-worker/check_kitty_side.py} ${pkgs.lib.concatStringsSep " " kittySide}
+    python3 -B -m unittest discover -s ${./kitty-worker} -p 'test_*.py' -v
     install -Dm644 ${./kitty-worker/kitty_async.py} $out/share/kitty-worker/kitty_async.py
     install -Dm644 ${./kitty-worker/worker.py} $out/share/kitty-worker/worker.py
     grep -q '"running-process==${runningProcessVersion}"' $out/share/kitty-worker/worker.py

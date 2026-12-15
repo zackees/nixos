@@ -140,18 +140,106 @@ def remote(wd):
     return f"https://{m.group(1)}/{path.strip('/')}"
 
 
+def env_var_of(pid, name):
+    """Read a single env var value from /proc/<pid>/environ, or ''."""
+    prefix = (name + "=").encode()
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            for item in f.read().split(b"\0"):
+                if item.startswith(prefix):
+                    return item[len(prefix):].decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def direct_children(pid):
+    try:
+        with open(f"/proc/{pid}/task/{pid}/children", encoding="utf-8", errors="replace") as f:
+            return [int(tok) for tok in f.read().split() if tok.isdigit()]
+    except OSError:
+        return []
+
+
+def resurrect_token_of(pid):
+    """Find CLUD_RESURRECT_TOKEN on `pid` or its direct child (agy/claude/codex).
+
+    `clud` mints CLUD_RESURRECT_TOKEN via setenv() after execve(), so the
+    kernel's /proc/<clud_pid>/environ only has it when passed from outside;
+    its direct child always inherits it at execve().
+    """
+    tok = env_var_of(pid, "CLUD_RESURRECT_TOKEN")
+    if tok:
+        return tok
+    for cpid in direct_children(pid)[:4]:
+        tok = env_var_of(cpid, "CLUD_RESURRECT_TOKEN")
+        if tok:
+            return tok
+    return ""
+
+
+def pgrp_of(pid):
+    """Process group id of `pid` from /proc/<pid>/stat, or None."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+        return int(rest[2])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def group_members(pgid, limit=16):
+    """Members of process group `pgid` reachable via direct children.
+
+    Restored kitty panes run `cmd_at_shell_startup` before bash enables
+    interactive job control, so `clud` stays in bash's process group
+    (`pgrp == tpgid == bash_pid`). Walking /proc/<pid>/task/<pid>/children
+    finds it in O(1) procfs reads without scanning /proc, and stops before
+    children that open their own session/pgrp (like agy/claude/codex).
+    """
+    members = [pgid]
+    seen = {pgid}
+    queue = [pgid]
+    while queue and len(members) < limit:
+        cur = queue.pop(0)
+        for cpid in direct_children(cur):
+            if len(members) >= limit:
+                break
+            if cpid > 0 and cpid not in seen and pgrp_of(cpid) == pgid:
+                seen.add(cpid)
+                members.append(cpid)
+                queue.append(cpid)
+    return members
+
+
 def panes(msg):
-    procs, dirs = {}, set()
+    procs, groups, dirs = {}, {}, set()
     for p in msg.get("panes", []):
-        for pid in {p.get("pid"), p.get("pgid")}:
-            if isinstance(pid, int) and pid > 0 and str(pid) not in procs:
+        pgid = p.get("pgid")
+        pids = set()
+        if isinstance(p.get("pid"), int) and p["pid"] > 0:
+            pids.add(p["pid"])
+        if isinstance(pgid, int) and pgid > 0:
+            if str(pgid) not in groups:
+                groups[str(pgid)] = group_members(pgid)
+            pids.update(groups[str(pgid)])
+        for pid in pids:
+            if str(pid) not in procs:
                 if (info := proc(pid)) is not None:
+                    cmdline = info.get("cmdline") or []
+                    if cmdline and os.path.basename(cmdline[0]) == "clud":
+                        tok = resurrect_token_of(pid)
+                        if tok:
+                            info["resurrect_token"] = tok
                     procs[str(pid)] = info
                     if info["cwd"]:
                         dirs.add(info["cwd"])
         if p.get("osc7"):
             dirs.add(p["osc7"])
-    return {"op": "panes", "procs": procs, "branches": {d: branch(d) for d in dirs},
+    # Drop any member whose proc() read raced with exit.
+    groups = {k: [m for m in v if str(m) in procs] for k, v in groups.items()}
+    return {"op": "panes", "procs": procs, "groups": groups,
+            "branches": {d: branch(d) for d in dirs},
             "remotes": {d: remote(d) for d in dirs}}
 
 
