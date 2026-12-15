@@ -48,6 +48,11 @@ let
     import running_process_service
     assert 'running_process' not in sys.modules"
   '';
+  # Isolate UV_CACHE_DIR so this always-on daemon never pins ~/.cache/uv/.lock (#77).
+  kittyWorkerBin = pkgs.writeShellScriptBin "kitty-worker" ''
+    export UV_CACHE_DIR="''${UV_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/kitty-worker/uv-cache}"
+    exec ${pkgs.uv}/bin/uv run --quiet --python-preference only-managed --script ${kittyWorker}/share/kitty-worker/worker.py "$@"
+  '';
 in {
   # kitty_async.py is loaded from here by home/kitty/tab_bar.py.
   environment.systemPackages = [ kittyWorker ];
@@ -64,7 +69,8 @@ in {
     after = [ "graphical-session.target" ];
     path = [ pkgs.uv pkgs.wl-clipboard pkgs.imagemagick ];
     serviceConfig = {
-      ExecStart = "${pkgs.uv}/bin/uv run --quiet --python-preference only-managed --script ${kittyWorker}/share/kitty-worker/worker.py";
+      ExecStart = "${kittyWorkerBin}/bin/kitty-worker";
+      CacheDirectory = "kitty-worker";
       Restart = "always";
       RestartSec = 1;
     };
