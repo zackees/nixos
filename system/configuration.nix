@@ -1109,6 +1109,7 @@ in
       ./nautilus.nix
       ./lastpass.nix
       ./dorion.nix
+      ./power-cap.nix
     ];
 
   # Use the systemd-boot EFI boot loader.
