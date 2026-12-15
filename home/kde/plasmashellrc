@@ -1,26 +1,22 @@
-[PlasmaViews][Panel 2511]
+[PlasmaViews][Panel 2547]
 alignment=1
 floating=0
 panelLengthMode=2
 panelVisibility=3
 shell=org.kde.plasma.desktop
 
-[PlasmaViews][Panel 2511][Defaults]
+[PlasmaViews][Panel 2547][Defaults]
 maxLength=600
 minLength=600
 offset=340
 thickness=36
 
-[PlasmaViews][Panel 2511][Horizontal2560]
-maxLength=600
-minLength=600
-offset=340
-
-[PlasmaViews][Panel 2513]
+[PlasmaViews][Panel 2549]
+alignment=132
 floating=0
 shell=org.kde.plasma.desktop
 
-[PlasmaViews][Panel 2513][Defaults]
+[PlasmaViews][Panel 2549][Defaults]
 thickness=44
 
 [PlasmaViews][Panel 656]

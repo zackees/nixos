@@ -33,7 +33,7 @@
     "pr_wait_fail_fast": true
   },
   "harness": {
-    "default": "default"
+    "default": "antigravity"
   },
   "hook_health": {
     "auto_fix_hooks": false
