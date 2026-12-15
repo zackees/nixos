@@ -54,7 +54,9 @@ cp "$REPO/home/voxtype/config.toml" "$HOME/.config/voxtype/config.toml"
 # voxtype's pre_recording_command and must keep a stable path, which a
 # /nix/store path is not.
 install -Dm644 "$REPO/system/voxtype-ducking.py" "$HOME/.local/libexec/voxtype-ducking.py"
-install -Dm644 -t "$HOME/.local/libexec/voxtype-focus" "$REPO"/system/voxtype-focus/*.py
+install -Dm644 "$REPO/system/voxtype-focus/select_pane.py" "$HOME/.local/libexec/voxtype-focus/select_pane.py"
+install -Dm755 "$REPO/system/voxtype-focus/kitty_pane.sh" "$HOME/.local/libexec/voxtype-focus/kitty_pane.sh"
+rm -f "$HOME/.local/libexec/voxtype-focus/focus_pane.py"
 # The wait logic lives in that script now (--prepare --wait), so there is no
 # second file and no bash in the pre-capture path.
 rm -f "$HOME/.local/libexec/voxtype-duck-wait.sh"

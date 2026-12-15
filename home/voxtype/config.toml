@@ -110,13 +110,16 @@ paste_keys = "shift+insert"
 # Borrow the clipboard for insertion, then restore its previous content.
 restore_clipboard = true
 restore_clipboard_delay_ms = 200
-# Activate the hovered window before paste. KWin preserves the focused
-# field and its caret when the pointer is elsewhere in the window.
+# Activate and capture the hovered window immediately when recording stops,
+# then recall that exact window before pasting a (possibly late) transcript.
+# KWin preserves the focused field and its caret without any mouse click.
 click_to_focus = true
 click_to_focus_method = "activate"
 click_to_focus_delay_ms = 50
-# KWin activates the OS window. Select the split within Kitty before Shift+Insert.
-pre_output_command = "/home/niteris/.nix-profile/bin/uv run --quiet --python-preference only-managed --script /home/niteris/.local/libexec/voxtype-focus/focus_pane.py"
+# Immediately select the hovered Kitty split on release and capture its pane ID,
+# then recall that exact pane (and tab) right after KWin recalls the OS window.
+focus_capture_command = "/home/niteris/.local/libexec/voxtype-focus/kitty_pane.sh capture"
+focus_recall_command = "/home/niteris/.local/libexec/voxtype-focus/kitty_pane.sh recall"
 # If switched back to type mode, pin the driver: the default tries wtype,
 # whose virtual keyboard protocol KWin does not implement. Voxtype's check
 # only verifies installation, so name ydotool explicitly for that mode.
