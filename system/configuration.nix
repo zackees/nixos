@@ -3511,6 +3511,11 @@ in
     wantedBy = [ "default.target" ];
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
+    # Never auto-restart on unrelated nixos-rebuild switches (zackees/nixos#81):
+    # `path` bakes /nix/store hashes for coreutils/systemd/glibc/tzdata into the
+    # unit, so leaving restartIfChanged = true kicks the live gateway mid-turn /
+    # mid-cron whenever nixpkgs shifts. Restart explicitly when updating Hermes.
+    restartIfChanged = false;
     # Retry forever rather than hitting systemd's default start limit when a
     # bad config or a network outage makes the gateway exit immediately.
     startLimitIntervalSec = 0;
@@ -3556,12 +3561,22 @@ in
       EnvironmentFile = "/home/niteris/dev/hermes/.openrouter.env";
       Restart = "always";
       RestartSec = 5;
-      # 75 = "another gateway already serves this profile": a healthy end
-      # state, never a reason to restart. 78 = config error.
-      RestartPreventExitStatus = "75 78";
+      # Upstream talos-hq/hermes-slim contract (hermes_cli/gateway.py,
+      # zackees/nixos#81):
+      #   75 (EX_TEMPFAIL) = supervised restart request (/restart, SIGUSR1
+      #      reload, Desktop stale-owner restart, transient lock retry).
+      #      NEVER put 75 in RestartPreventExitStatus — that parks the unit
+      #      dead in `failed` state until manual intervention.
+      #   78 (EX_CONFIG)   = permanent config error; stop restarting.
+      RestartForceExitStatus = 75;
+      SuccessExitStatus = 75;
+      RestartPreventExitStatus = 78;
       KillMode = "mixed";
       KillSignal = "SIGTERM";
       ExecReload = "/bin/kill -USR1 $MAINPID";
+      # Stamp the planned-stop marker before SIGTERM lands so systemctl stop /
+      # restart exits cleanly (0) instead of status=1/FAILURE (#81).
+      ExecStop = "-/home/niteris/dev/talos-hq/hermes-slim/.venv-desktop/bin/python -m gateway.systemd_stop_mark";
       # Bare interpreter, not bin/hermes: this runs after the unit stops and
       # must not inherit the wrapper's environment.
       ExecStopPost = "-/home/niteris/dev/talos-hq/hermes-slim/.venv-desktop/bin/python -m gateway.cgroup_cleanup";
@@ -3615,6 +3630,9 @@ in
     wantedBy = [ "default.target" ];
     after = [ "network-online.target" "hermes-gateway.service" ];
     wants = [ "network-online.target" ];
+    # Match hermes-gateway.service (#81): never kick the dashboard on unrelated
+    # nixos-rebuild switches.
+    restartIfChanged = false;
     # Same PATH reasoning as hermes-gateway above: pip needs ~/.venv/bin, and
     # the dashboard's embedded session shells need the systemPackages dir.
     path = [
@@ -3626,13 +3644,22 @@ in
       "/run/current-system/sw"
       "/home/niteris/.nix-profile"
     ];
-    environment.HERMES_HOME = "/home/niteris/dev/hermes";
+    environment = {
+      HERMES_HOME = "/home/niteris/dev/hermes";
+      # Run the live hermes-slim checkout alongside hermes-gateway and
+      # hermesLauncher so the dashboard never drifts to the older Nix store
+      # hermesPkg (#81).
+      PYTHONPATH = "/home/niteris/dev/talos-hq/hermes-slim";
+    };
     serviceConfig = {
       Type = "simple";
-      ExecStart = "${hermesPkg}/bin/hermes dashboard --host 127.0.0.1 --port 9119 --no-open";
-      WorkingDirectory = "/home/niteris/dev/hermes";
+      ExecStart = "/home/niteris/dev/talos-hq/hermes-slim/.venv-desktop/bin/python -m hermes_cli.main dashboard --host 127.0.0.1 --port 9119 --no-open --skip-build";
+      WorkingDirectory = "/home/niteris/dev/talos-hq/hermes-slim";
+      EnvironmentFile = "/home/niteris/dev/hermes/.openrouter.env";
       Restart = "always";
       RestartSec = 5;
+      # 78 (EX_CONFIG): port retired/owned by the gateway webapp; do not spin.
+      RestartPreventExitStatus = 78;
       KillMode = "mixed";
       KillSignal = "SIGTERM";
       TimeoutStopSec = 30;
