@@ -46,7 +46,7 @@ nvme0n1     953.9G
     39	obs_mix.monitor	PipeWire	float32le 2ch 48000Hz	SUSPENDED
     75	alsa_input.usb-Elgato_Cam_Link_4K_0005C96983000-03.analog-stereo	PipeWire	s16le 2ch 48000Hz	SUSPENDED
     76	alsa_output.usb-Elgato_Systems_Elgato_Wave_3_BS38J1A03981-00.analog-stereo.monitor	PipeWire	s24le 2ch 48000Hz	SUSPENDED
-    77	alsa_input.usb-Elgato_Systems_Elgato_Wave_3_BS38J1A03981-00.mono-fallback	PipeWire	s24le 1ch 48000Hz	IDLE
+    77	alsa_input.usb-Elgato_Systems_Elgato_Wave_3_BS38J1A03981-00.mono-fallback	PipeWire	s24le 1ch 48000Hz	SUSPENDED
     80	alsa_output.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Line__sink.monitor	PipeWire	s32le 2ch 48000Hz	RUNNING
     82	alsa_input.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Mic2__source	PipeWire	float32le 1ch 48000Hz	SUSPENDED
     84	alsa_input.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Mic1__source	PipeWire	float32le 1ch 48000Hz	SUSPENDED
