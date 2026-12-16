@@ -42,8 +42,9 @@ class FakePane:
 
 
 class FakeTab:
-    def __init__(self, active):
+    def __init__(self, active, windows=None):
         self.active = active
+        self.windows = list(windows) if windows is not None else [active]
         self.activated = []
 
     def set_active_window(self, pane):
@@ -52,8 +53,11 @@ class FakeTab:
 
 
 class FakeManager:
-    def __init__(self, active_pane, hit_pane):
-        self.active_tab = FakeTab(active_pane)
+    def __init__(self, active_pane, hit_pane, windows=None, extra_tabs=0):
+        if windows is None:
+            windows = [active_pane] if hit_pane is active_pane else [active_pane, hit_pane]
+        self.active_tab = FakeTab(active_pane, windows=windows)
+        self.tabs = [self.active_tab] + [FakeTab(FakePane(900 + i)) for i in range(extra_tabs)]
         self._hit = hit_pane
 
     @property
@@ -91,11 +95,27 @@ class TestSelectPane(unittest.TestCase):
         self.assertEqual(mgr.active_tab.activated, [22])
         self.assertEqual(mgr.last_xy, (750.0, 125.0))
 
-    def test_returns_id_even_when_already_active_for_later_recall(self):
+    def test_single_tab_single_pane_returns_empty_to_skip_recall(self):
         p1 = FakePane(11, "solo")
         mgr = FakeManager(active_pane=p1, hit_pane=p1)
         self._install_kitty_fast(1, (0, 0, 800, 600))
         out = self.mod.handle_result(["select_pane.py", "0.5", "0.5", "solo"], None, None, FakeBoss({1: mgr}))
+        self.assertEqual(out, "")
+        self.assertEqual(mgr.active_tab.activated, [])
+
+    def test_returns_id_when_already_active_in_multi_pane_tab(self):
+        p1, p2 = FakePane(11, "left"), FakePane(22, "right")
+        mgr = FakeManager(active_pane=p1, hit_pane=p1, windows=[p1, p2])
+        self._install_kitty_fast(1, (0, 0, 800, 600))
+        out = self.mod.handle_result(["select_pane.py", "0.25", "0.5", "left"], None, None, FakeBoss({1: mgr}))
+        self.assertEqual(out, "11")
+        self.assertEqual(mgr.active_tab.activated, [])
+
+    def test_returns_id_when_single_pane_in_multi_tab_window(self):
+        p1 = FakePane(11, "tab1")
+        mgr = FakeManager(active_pane=p1, hit_pane=p1, extra_tabs=1)
+        self._install_kitty_fast(1, (0, 0, 800, 600))
+        out = self.mod.handle_result(["select_pane.py", "0.5", "0.5", "tab1"], None, None, FakeBoss({1: mgr}))
         self.assertEqual(out, "11")
         self.assertEqual(mgr.active_tab.activated, [])
 

@@ -2380,6 +2380,12 @@ in
   # does not support the virtual keyboard protocol"). ydotool goes through
   # /dev/uinput instead, so it is compositor-independent and works on KDE.
   programs.ydotool.enable = true;
+  # Keep Shift+Insert keystroke injection ahead of saturated builds in
+  # system.slice (nix-daemon, Docker) and user.slice.
+  systemd.services.ydotoold.serviceConfig = {
+    Nice = -10;
+    CPUWeight = 10000;
+  };
 
   # Run the voxtype daemon for the graphical session; Meta+H (a KDE global
   # shortcut) calls `voxtype record toggle`, which signals this daemon.
@@ -2483,6 +2489,12 @@ in
       RuntimeDirectoryMode = "0700";
       RuntimeDirectoryPreserve = "yes";
       TimeoutStopSec = 15;
+      # Keep the resident ducking watcher responsive under build load so
+      # voxtype-duck-wait.sh hits the ~5 ms fast path instead of timing out
+      # to the uv fallback.
+      CPUWeight = 10000;
+      Nice = -10;
+      LimitNICE = "-10";
     };
   };
 

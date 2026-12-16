@@ -43,4 +43,6 @@ def handle_result(args, answer, target_window_id, boss):
         return ""
     if pane is not manager.active_window:
         manager.active_tab.set_active_window(pane)
+    if len(manager.tabs) == 1 and len(manager.active_tab.windows) == 1:
+        return ""
     return str(pane.id)

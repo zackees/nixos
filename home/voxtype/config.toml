@@ -100,13 +100,15 @@ context_window_optimization = false
 # paste binding in kitty and the standard paste shortcut in GUI text fields.
 mode = "paste"
 # The local capture-timing patch runs this synchronously before the start cue
-# and before opening the microphone. Upstream runs this hook after capture.
-# One uv command, no shell script: --wait makes it read the flag the watcher
-# sets (usually already set, since `preparing` is published before this hook)
-# and duck synchronously only if the watcher did not answer in 300 ms. uv, not
-# /run/current-system/sw/bin/python3 -- see system/voxtype-ducking.py.
-pre_recording_command = "/home/niteris/.nix-profile/bin/uv run --no-project --quiet --python-preference only-managed --script /home/niteris/.local/libexec/voxtype-ducking.py --prepare --wait"
+# and before opening the microphone. A tiny POSIX sh wrapper polls the 1-byte
+# levels.ducked flag written by the resident voxtype-ducking.service watcher
+# (~5 ms hot path) and only execs `uv run ... voxtype-ducking.py --prepare` if
+# the watcher does not answer in 300 ms.
+pre_recording_command = "/home/niteris/.local/libexec/voxtype-duck-wait.sh"
 paste_keys = "shift+insert"
+# Short settle delay after wl-copy before ydotool injects Shift+Insert
+# (default when unset/0 is 100 ms; 25 ms trims 75 ms off every paste).
+pre_type_delay_ms = 25
 # Borrow the clipboard for insertion, then restore its previous content.
 restore_clipboard = true
 restore_clipboard_delay_ms = 200
@@ -148,3 +150,7 @@ on_transcription = true
 # in ~/.local/share/voxtype/models/.
 model = "parakeet-tdt-0.6b-v2"
 streaming = false
+# Cap ONNX Runtime CPU intra-op threads so mel/shape/TDT fallback ops do not
+# thrash across 128 hardware threads under build load (benchmarked 2/4/8/unset
+# under 96-worker CPU burn: threads=8 held 0.083s mean at load avg 63.9).
+threads = 8
