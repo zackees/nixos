@@ -22,6 +22,7 @@ import time
 INTERVAL = 5.0
 FOCUS_INTERVAL = 0.5
 UNSERIALIZE = "kitty-unserialize-data="
+_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
 def continue_agent(command, resurrect_token=None):
@@ -39,7 +40,14 @@ def continue_agent(command, resurrect_token=None):
             return command
     if not words:
         return command
-    name = os.path.basename(words[0])
+    idx = 0
+    while idx < len(words) and _ENV_ASSIGN.match(words[idx]):
+        idx += 1
+    if idx >= len(words):
+        return command
+    env_prefix = words[:idx]
+    cmd_words = words[idx:]
+    name = os.path.basename(cmd_words[0])
     if name == "clud":
         # Preserve an explicit --resurrect-token (talos-hq/clud#3286) or the
         # live CLUD_RESURRECT_TOKEN observed by kitty-worker so each pane
@@ -47,10 +55,10 @@ def continue_agent(command, resurrect_token=None):
         token_flags = []
         harness = []
         i = 1
-        while i < len(words):
-            w = words[i]
-            if w == "--resurrect-token" and i + 1 < len(words):
-                token_flags = [w, words[i + 1]]
+        while i < len(cmd_words):
+            w = cmd_words[i]
+            if w == "--resurrect-token" and i + 1 < len(cmd_words):
+                token_flags = [w, cmd_words[i + 1]]
                 i += 2
                 continue
             if w.startswith("--resurrect-token="):
@@ -59,8 +67,8 @@ def continue_agent(command, resurrect_token=None):
                 continue
             if w in ("--codex", "--gemini", "--opencode", "--claude", "--antigravity", "--agy"):
                 harness.append(w)
-            elif w == "--harness" and i + 1 < len(words):
-                harness.extend([w, words[i + 1]])
+            elif w == "--harness" and i + 1 < len(cmd_words):
+                harness.extend([w, cmd_words[i + 1]])
                 i += 2
                 continue
             elif w.startswith("--harness="):
@@ -69,16 +77,16 @@ def continue_agent(command, resurrect_token=None):
         if not token_flags and resurrect_token:
             token_flags = ["--resurrect-token", str(resurrect_token)]
         if token_flags:
-            words = [words[0]] + harness + token_flags
+            words = env_prefix + [cmd_words[0]] + harness + token_flags
         else:
             # `-c 0` picks the newest session in this directory straight away;
             # bare -c opens a picker, which a restore cannot answer. The harness
             # flag stays, so a codex/claude/agy pane continues the right harness.
-            words = [words[0]] + harness + ["-c", "0"]
+            words = env_prefix + [cmd_words[0]] + harness + ["-c", "0"]
     elif name == "claude":
-        words = [words[0], "--continue"]
+        words = env_prefix + [cmd_words[0], "--continue"]
     elif name == "codex":
-        words = [words[0], "resume", "--last"]
+        words = env_prefix + [cmd_words[0], "resume", "--last"]
     else:
         return command
     return words if isinstance(command, list) else shlex.join(words)
