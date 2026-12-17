@@ -363,11 +363,11 @@
     "talos-vox": {
       "flake": false,
       "locked": {
-        "lastModified": 1797408573,
-        "narHash": "sha256-lW5W2ivLEirrjA0HUpAMSMmZtFtB2Os3vlUGJ3Nuac0=",
+        "lastModified": 1797467477,
+        "narHash": "sha256-JiBsCJh4Nhpc4+eXlfe49OCB8BeN6A9PSgsH5leiPxQ=",
         "ref": "dev",
-        "rev": "e14d3cb53fe7b6245130c6acad49ad2a960613a1",
-        "revCount": 1455,
+        "rev": "51b6dc8afd97dfa5616b6c31d8821e8dc99f5cc5",
+        "revCount": 1458,
         "type": "git",
         "url": "https://github.com/talos-hq/talos-vox"
       },

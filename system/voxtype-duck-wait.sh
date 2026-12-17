@@ -13,12 +13,25 @@ UV_BIN="${VOXTYPE_UV_BIN:-/home/niteris/.nix-profile/bin/uv}"
 DUCKING_SCRIPT="${VOXTYPE_DUCKING_SCRIPT:-/home/niteris/.local/libexec/voxtype-ducking.py}"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 FLAG="${VOXTYPE_DUCKED_FLAG:-$RUNTIME_DIR/voxtype-ducking/levels.ducked}"
+PID_FILE="${VOXTYPE_DUCK_PID_FILE:-$RUNTIME_DIR/voxtype-ducking/watcher.pid}"
 POLL_INTERVAL="${VOXTYPE_DUCK_POLL_INTERVAL:-0.005}"
 MAX_POLLS="${VOXTYPE_DUCK_MAX_POLLS:-60}"
 
-# Preserve the user's explicit "stop ducking" override when the watcher is stopped.
-if ! "$SYSTEMCTL_BIN" --user is-active --quiet voxtype-ducking.service; then
-  exit 0
+# Fast pure-shell liveness check via watcher.pid (~0.1 ms, avoids ~10 ms
+# systemctl fork on every hotkey press); fall back to systemctl only if the
+# pidfile is absent or stale, preserving the user's "stop ducking" override.
+watcher_alive=0
+if [ -r "$PID_FILE" ]; then
+  pid=""
+  IFS= read -r pid < "$PID_FILE" 2>/dev/null || true
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    watcher_alive=1
+  fi
+fi
+if [ "$watcher_alive" -eq 0 ]; then
+  if ! "$SYSTEMCTL_BIN" --user is-active --quiet voxtype-ducking.service; then
+    exit 0
+  fi
 fi
 
 i=0

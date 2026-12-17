@@ -93,6 +93,12 @@ cold_model_timeout_secs = 0
 # Off by default upstream only because large-v3/turbo can fall into repetition
 # loops with it -- and the model is now large-v3-turbo, so it stays off.
 context_window_optimization = false
+# Chunked eager decoding (applies across all batch engines including Parakeet):
+# decodes 3s quiet-bounded chunks and completed phrases after a 300ms pause
+# while you hold F14, so releasing F14 triggers an almost-instant paste.
+eager_processing = true
+eager_chunk_secs = 3.0
+eager_pause_flush_ms = 300
 
 [output]
 # Paste the complete result instead of emitting thousands of individual
@@ -132,10 +138,13 @@ fallback_to_clipboard = true
 
 [audio.feedback]
 # Beep when recording starts and stops - an audible cue alongside the OSD,
-# for when the overlay is off-screen or the eyes are elsewhere.
+# for when the overlay is off-screen or the eyes are elsewhere. Use the crisp
+# 50 ms subtle pip + 15 ms tail (down from 150 ms + 75 ms) so quick presses
+# never lose their opening words while avoiding speaker-to-mic bleed.
 enabled = true
-theme = "default"
+theme = "subtle"
 volume = 0.7
+start_cue_tail_ms = 15
 
 [output.notification]
 on_recording_start = false

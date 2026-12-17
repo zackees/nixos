@@ -15,28 +15,40 @@ mixes and application volumes stay under their existing controls. The journal
 is saved before changing gains so ExecStopPost can recover after a crash.
 """
 import argparse
+import ctypes
 import fcntl
 import json
 import math
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import threading
 import time
 
 GAIN = 0.25  # -12.04 dB in PipeWire's linear amplitude units.
+_IN_NONBLOCK = 0o4000
+_IN_CLOEXEC = 0o2000000
+_IN_MODIFY = 0x00000002
+_IN_CLOSE_WRITE = 0x00000008
+_IN_MOVED_TO = 0x00000080
+_IN_CREATE = 0x00000100
+_IN_WATCH_MASK = _IN_MODIFY | _IN_CLOSE_WRITE | _IN_MOVED_TO | _IN_CREATE
+
+
+def _pw_command(*args):
+    return (str(Path('/run/current-system/sw/bin') / args[0]), *args[1:])
 
 
 def run(*args):
-    command = str(Path('/run/current-system/sw/bin') / args[0])
-    return subprocess.run((command, *args[1:]), check=True, capture_output=True,
+    return subprocess.run(_pw_command(*args), check=True, capture_output=True,
                           text=True, timeout=3).stdout
 
 
 def playback_devices():
     devices = {}
-    for obj in json.loads(run('pw-dump')):
+    for obj in json.loads(run('pw-dump', 'Node')):
         info = obj.get('info', {})
         props = info.get('props', {})
         if (props.get('media.class') != 'Audio/Sink' or 'device.id' not in props
@@ -54,6 +66,111 @@ def set_volumes(node, volumes):
     run('pw-cli', 'set-param', str(node), 'Props', json.dumps({'channelVolumes': volumes}))
 
 
+def set_volumes_batch(updates):
+    """Apply volume updates across multiple PipeWire sinks concurrently."""
+    if not updates:
+        return
+    if len(updates) == 1:
+        node, volumes = updates[0]
+        set_volumes(node, volumes)
+        return
+    procs = [
+        subprocess.Popen(
+            _pw_command('pw-cli', 'set-param', str(node), 'Props',
+                        json.dumps({'channelVolumes': volumes})),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for node, volumes in updates
+    ]
+    first_err = None
+    for proc in procs:
+        try:
+            _, stderr = proc.communicate(timeout=3)
+            if proc.returncode != 0 and first_err is None:
+                first_err = subprocess.CalledProcessError(proc.returncode, proc.args, stderr=stderr)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.communicate()
+            if first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
+
+
+class StateWatcher:
+    """Wait for state-file writes via Linux inotify (sub-ms wake, ~0 idle CPU)."""
+
+    def __init__(self, state_path: Path):
+        self.state_dir = state_path.parent
+        self._fd = -1
+        self._wd = -1
+        self._libc = None
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        try:
+            libc = ctypes.CDLL('libc.so.6', use_errno=True)
+            libc.inotify_init1.argtypes = [ctypes.c_int]
+            libc.inotify_init1.restype = ctypes.c_int
+            libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            libc.inotify_add_watch.restype = ctypes.c_int
+            fd = libc.inotify_init1(_IN_NONBLOCK | _IN_CLOEXEC)
+            if fd >= 0:
+                self._libc = libc
+                self._fd = fd
+                self._ensure_watch()
+        except OSError:
+            self._fd = -1
+
+    def _ensure_watch(self):
+        if self._fd < 0 or self._wd >= 0 or not self.state_dir.is_dir():
+            return
+        wd = self._libc.inotify_add_watch(
+            self._fd, os.fsencode(self.state_dir), _IN_WATCH_MASK
+        )
+        if wd >= 0:
+            self._wd = wd
+
+    def wake(self):
+        try:
+            os.write(self._wake_w, b'x')
+        except OSError:
+            pass
+
+    def wait(self, timeout: float):
+        self._ensure_watch()
+        if self._fd < 0 or self._wd < 0:
+            ready, _, _ = select.select([self._wake_r], [], [], min(timeout, 0.02))
+            if ready:
+                self._drain(self._wake_r)
+            return
+        ready, _, _ = select.select([self._fd, self._wake_r], [], [], timeout)
+        for fd in ready:
+            self._drain(fd)
+
+    @staticmethod
+    def _drain(fd: int):
+        while True:
+            try:
+                if not os.read(fd, 4096):
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def close(self):
+        for fd in (self._fd, self._wake_r, self._wake_w):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._fd = self._wake_r = self._wake_w = -1
+
+
 def same_levels(a, b):
     # ALSA hardware/software gain splitting can round values slightly.
     return len(a) == len(b) and all(math.isclose(x, y, rel_tol=0.02, abs_tol=0.00002)
@@ -68,10 +185,16 @@ def watcher_running():
 
 
 class Ducker:
-    def __init__(self, journal, snapshot=playback_devices, change=set_volumes):
+    def __init__(self, journal, snapshot=playback_devices, change=set_volumes, change_batch=None):
         self.journal = journal
         self.snapshot = snapshot
         self.change = change
+        if change_batch is not None:
+            self.change_batch = change_batch
+        elif change is set_volumes:
+            self.change_batch = set_volumes_batch
+        else:
+            self.change_batch = None
         self.saved = json.loads(journal.read_text()) if journal.exists() else {}
 
     def save(self):
@@ -82,8 +205,19 @@ class Ducker:
     def reload(self):
         self.saved = json.loads(self.journal.read_text()) if self.journal.exists() else {}
 
+    def _apply_updates(self, updates):
+        if not updates:
+            return
+        if self.change_batch is not None:
+            self.change_batch(updates)
+        else:
+            for node, volumes in updates:
+                self.change(node, volumes)
+
     def update(self, recording):
         devices = self.snapshot()
+        updates = []
+        dirty = False
         if recording:
             for name, device in devices.items():
                 if name in self.saved:
@@ -91,17 +225,25 @@ class Ducker:
                 original = device['volumes'][:]
                 lowered = [v * GAIN for v in original]
                 self.saved[name] = {'original': original, 'lowered': lowered}
+                updates.append((device['id'], lowered))
+                dirty = True
+            if dirty:
+                # Save journal before applying gain changes so ExecStopPost can recover.
                 self.save()
-                self.change(device['id'], lowered)
+                self._apply_updates(updates)
         else:
             for name, entry in list(self.saved.items()):
                 device = devices.get(name)
                 if device is None:
                     continue  # Keep recovery data until an unplugged device returns.
                 if same_levels(device['volumes'], entry['lowered']):
-                    self.change(device['id'], entry['original'])
+                    updates.append((device['id'], entry['original']))
                 # A manual volume change while dictating takes precedence.
                 del self.saved[name]
+                dirty = True
+            if updates:
+                self._apply_updates(updates)
+            if dirty:
                 self.save()
 
 
@@ -170,8 +312,16 @@ def main():
                     raise
             return
     stopped = threading.Event()
+    watcher = StateWatcher(state)
+    pid_file = journal.with_name('watcher.pid')
+
+    def handle_stop(*_):
+        stopped.set()
+        watcher.wake()
+
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stopped.set())
+        signal.signal(sig, handle_stop)
+    pid_file.write_text(str(os.getpid()))
     previous = None
     refresh_at = 0
     try:
@@ -191,8 +341,13 @@ def main():
                         print('Playback ducked by 12 dB' if recording else 'Playback restored', flush=True)
                     previous = recording
                     refresh_at = now + 0.5
-            stopped.wait(0.02)
+            watcher.wait(0.5)
     finally:
+        watcher.close()
+        try:
+            pid_file.unlink()
+        except FileNotFoundError:
+            pass
         with journal.with_suffix('.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             ducker.reload()
