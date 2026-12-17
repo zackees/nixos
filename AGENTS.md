@@ -614,13 +614,38 @@ Hermes Agent -- the Telegram gateway and the local dashboard -- is declared in
 and `hermes-dashboard`. The second bot (the `assistant` profile) has no unit
 of its own: upstream multiplexes every profile through the one host gateway,
 and a per-profile `gateway run` now exits 78 -- so a missing
-`hermes-gateway-assistant` is correct, not a failure. The package comes from the `hermes-agent` flake input,
-pinned by revision in `flake.nix`.
+`hermes-gateway-assistant` is correct, not a failure.
 
-Its state does **not** move. `HERMES_HOME` is still `/home/niteris/dev/hermes`
-(and `profiles/assistant` for the second bot), owned by `niteris`, with
-`config.yaml`, `.env`, sessions, memories, skills and cron exactly where they
-were. Only the service definitions became declarative.
+**Live `hermes-slim` checkout wiring (zackees/nixos#66, #81, #84).** Both user
+units and the desktop launcher run directly from the live checkout at
+`/home/niteris/dev/talos-hq/hermes-slim` (`.venv-desktop/bin/python`,
+`PYTHONPATH=/home/niteris/dev/talos-hq/hermes-slim`, and
+`apps/desktop/scripts/linux-source-launch.mjs`) so Desktop, Gateway, and
+Dashboard always share one commit SHA:
+
+- **Single desktop launcher:** `hermes-launcher.desktop` is the only Hermes
+  `.desktop` entry in `/run/current-system/sw/share/applications/`.
+  `hermesDesktop` is kept in `let` only to supply the 1024×1024 icon (exposed
+  to Plasma via `hermesIcon`) and is deliberately omitted from
+  `environment.systemPackages` so no stale Nix `sw/bin/hermes-desktop` or
+  competing `com.nousresearch.hermes.desktop` exists.
+- **Mutable user config (no `HERMES_MANAGED=nixos`):** Neither
+  `hermes-gateway.service` nor `hermes-dashboard.service` exports
+  `HERMES_MANAGED=nixos`, because that flag activates Hermes's full
+  declarative-config write-lock (rejecting UI/API edits to `config.yaml`,
+  `.env`, MCP servers, and plugins with HTTP 409) while
+  `/home/niteris/dev/hermes/{config.yaml,.env}` stay user-owned and mutable.
+  `talos-hq/hermes-slim#252` detects `/etc/systemd/user/hermes-gateway.service`
+  natively as an external systemd owner unit without write-locking config.
+- **`HERMES_HOME=/home/niteris/dev/hermes`:** Exported system-wide via
+  `environment.sessionVariables` (as well as in both units and
+  `hermes-launcher.desktop`), so interactive shells, CLI commands, and GUI apps
+  all use `/home/niteris/dev/hermes` (and `profiles/assistant` for the second
+  bot) rather than `~/.hermes`. State stays owned by `niteris` with
+  `config.yaml`, `.env`, sessions, memories, skills, and cron untouched.
+- **Dashboard & `go/hermes` proxy:** `hermes-dashboard.service` listens on
+  `127.0.0.1:9119`, and `services.nginx.virtualHosts."go"` proxies `go/hermes`
+  to `http://127.0.0.1:9119`.
 
 **User units shadow system ones, silently.** NixOS writes these into
 `/etc/systemd/user/`, but systemd searches `~/.config/systemd/user/` first --
@@ -650,18 +675,31 @@ drop-in is applied *after* the unit, so stale drop-ins silently replaced the
 declared PATH and inverted `hermes-slim`'s exit-75 restart contract (parking
 `hermes-gateway.service` dead in `failed` state on reloads/restarts; see
 zackees/nixos#81). Everything those drop-ins carried — `EnvironmentFile`,
-`hermes-slim` `ExecStart`/`PYTHONPATH`, `RestartForceExitStatus=75`,
-`SuccessExitStatus=75`, `RestartPreventExitStatus=78`, `ExecStop` running
-`gateway.systemd_stop_mark`, and `restartIfChanged = false` — is now declared
-in `system/configuration.nix` for both `hermes-gateway` and `hermes-dashboard`.
-Do not add `~/.config/systemd/user/hermes-*.service.d/*.conf` drop-ins back;
-verify with `scripts/test-hermes-units.py --check-live-dropins`. The declared
-`path` list is the whole PATH, so when adding anything the agent shells out to,
-add it there too.
+`hermes-slim` `ExecStart`/`PYTHONPATH`,
+`RestartForceExitStatus=75`, `SuccessExitStatus=75`,
+`RestartPreventExitStatus=78`, `ExecStop` running `gateway.systemd_stop_mark`,
+and `restartIfChanged = false` — is now declared in `system/configuration.nix`
+for both `hermes-gateway` and `hermes-dashboard`. Do not add
+`~/.config/systemd/user/hermes-*.service` units or
+`~/.config/systemd/user/hermes-*.service.d/*.conf` drop-ins back; verify the
+built closure (units, launcher, `HERMES_HOME`, `go/hermes` nginx proxy, and
+live user-unit shadowing) with:
 
-**To update Hermes, bump the revision in `flake.nix`** and rebuild. Do not run
-`hermes update`: it installs into the nix profile, which is the drift this
-replaced.
+```bash
+scripts/test-hermes-units.py --root ./result --check-live-dropins
+```
+
+The declared `path` list is the whole PATH, so when adding anything the agent
+shells out to, add it there too.
+
+**Updating Hermes:** The live gateway, dashboard, and desktop app run directly
+from `/home/niteris/dev/talos-hq/hermes-slim`; restart the user units
+explicitly (`systemctl --user restart hermes-gateway hermes-dashboard`) after
+updating that checkout, since `restartIfChanged = false` keeps unrelated NixOS
+rebuilds from interrupting live turns. To update the pinned Nix `hermesPkg`
+CLI and icon fallback, bump `hermes-agent` in `flake.nix` and rebuild. Do not
+run `hermes update` or `hermes gateway install`: they install competing nix
+profile binaries or shadowing `~/.config/systemd/user/` units.
 
 ## sudo on this machine
 

@@ -444,12 +444,22 @@ let
     ];
   };
 
-  # Hermes Desktop, the native Electron app, built from the same patched
-  # source and pointed at hermesPkg's bin/hermes. A menu launch reads no shell
-  # profile, so HERMES_HOME is baked in or the app would open ~/.hermes.
+  # Kept in `let` only for its 1024x1024 PNG icon (used by `hermesLauncher`
+  # and `hermesIcon`). Deliberately NOT in `environment.systemPackages` so
+  # its stale Nix `bin/hermes-desktop` binary and competing
+  # `com.nousresearch.hermes.desktop` entry never appear alongside the live
+  # hermes-slim `hermes-launcher.desktop` (zackees/nixos#84).
   hermesDesktop = hermesPkg.passthru.hermesDesktop.override {
     extraEnv.HERMES_HOME = "/home/niteris/dev/hermes";
   };
+
+  # Icon-only package exposing `/run/current-system/sw/share/icons/hicolor/1024x1024/apps/hermes.png`
+  # for `system/dev-launcher/contents/ui/main.qml` without installing
+  # `hermesDesktop`'s binary or `.desktop` file (zackees/nixos#84).
+  hermesIcon = pkgs.runCommand "hermes-icon" { } ''
+    install -Dm644 "${hermesDesktop}/share/icons/hicolor/1024x1024/apps/hermes.png" \
+      "$out/share/icons/hicolor/1024x1024/apps/hermes.png"
+  '';
 
   # The desktop icon's entry: a click opens the native app, and right-click
   # offers the web view (pyweb-view of go/hermes), so either is one gesture
@@ -476,7 +486,7 @@ let
     # current virtual desktop. Use hermesBuildPkgs.electron to match the ABI of
     # apps/desktop/build/native-deps. (zackees/nixos#66)
     exec = "systemd-run --user --scope --quiet -p CPUWeight=1000 --setenv=HERMES_HOME=/home/niteris/dev/hermes --setenv=HERMES_DESKTOP_PYTHON=/home/niteris/dev/talos-hq/hermes-slim/.venv-desktop/bin/python ${pkgs.nodejs}/bin/node /home/niteris/dev/talos-hq/hermes-slim/apps/desktop/scripts/linux-source-launch.mjs ${hermesBuildPkgs.electron}/bin/electron --ozone-platform=wayland --no-sandbox";
-    icon = "${hermesDesktop}/share/icons/hicolor/1024x1024/apps/hermes.png";
+    icon = "${hermesIcon}/share/icons/hicolor/1024x1024/apps/hermes.png";
     categories = [ "Network" ];
     startupWMClass = "com.nousresearch.hermes";
     actions.web = {
@@ -1255,7 +1265,7 @@ in
   #
   # Keeping the name took three attempts, and the shape below is the one
   # that works:
-  #  - a redirect swaps the bar to 127.0.0.1:9120/kanban, which defeats the
+  #  - a redirect swaps the bar to 127.0.0.1:9119/kanban, which defeats the
   #    short name;
   #  - a plain proxy of /hermes -> /kanban serves the right HTML, but hermes
   #    is a single-page app whose router owns the pathname: it sees /hermes,
@@ -1329,9 +1339,9 @@ in
       locations =
         let
           hermes = path: {
-            proxyPass = "http://127.0.0.1:9120${path}";
+            proxyPass = "http://127.0.0.1:9119${path}";
             proxyWebsockets = true;
-            extraConfig = "proxy_set_header Host 127.0.0.1:9120;";
+            extraConfig = "proxy_set_header Host 127.0.0.1:9119;";
           };
           frame = pkgs.writeTextDir "hermes" ''
             <!doctype html><title>go/hermes</title>
@@ -1554,7 +1564,7 @@ in
   environment.systemPackages = with pkgs; [
     mlGpu
     hermesPkg           # `hermes` CLI from talos-hq/hermes-slim (replaces the old nix profile entry)
-    hermesDesktop       # native Hermes app; see let-block above
+    hermesIcon          # Hermes PNG icon only; `hermesDesktop` intentionally omitted (#84)
     hermesLauncher      # desktop icon's desktop/web entry; see let-block
     dockerVm
     openssl             # `openssl` CLI (bin output); the libraries are in devLibraries.
@@ -1980,6 +1990,9 @@ in
     # Without this its build script fails before compiling anything; verified
     # with clang-sys 1.9.1.
     LIBCLANG_PATH = "${devLibraryEnv}/lib";
+    # Keep interactive shells, editors, and GUI tools pointed at the canonical
+    # Hermes state directory instead of falling back to ~/.hermes (#84).
+    HERMES_HOME = "/home/niteris/dev/hermes";
   };
 
   # Cover services too: PAM/login shell variables alone do not reach every
