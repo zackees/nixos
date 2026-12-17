@@ -318,10 +318,10 @@ let
   # Upstream ships its own desktop ID (io.github.obs_rust.OBSStudioRust); it is
   # renamed here to the obs-studio-rust names the dock pins. Stock OBS stays
   # installed alongside it.
-  obsRustVersion = "1.0.1-beta.20261207";
+  obsRustVersion = "1.0.1-beta.20261214";
   obsRustSrc = pkgs.fetchurl {
     url = "https://github.com/obs-rust/obs-studio/releases/download/obs-studio-rust-v${obsRustVersion}/OBS-Studio-Rust-${obsRustVersion}-linux-x86_64.AppImage";
-    hash = "sha256-wDL2J6Bp7G94yh17igFZ+FgsnQhx6iI/+AeA6LnR53s=";
+    hash = "sha256-VzBxAJ3zP3XwO9r9ZQj54pXH+fs4/KlYEGMC4dhdRJg=";
   };
   obsRustExtracted = pkgs.appimageTools.extract {
     pname = "obs-studio-rust";
