@@ -2375,10 +2375,20 @@ in
   # Deliberately NOT matching "*": a wildcard would also grab ydotoold's
   # virtual device, which is what voxtype types transcriptions through, so
   # keyd would be remapping voxtype's own output.
+  #
+  # And only the KEYBOARD interfaces (`k:`). A bare vendor:product id also
+  # matches the mouse's pointer interface, and keyd then grabs it and
+  # re-emits every click through "keyd virtual pointer" -- its own log warns
+  # its mouse handling is YMMV. That put a remapper with nothing to remap in
+  # the path of every button; when middle-click paste stopped working
+  # (zackees/nixos#87) it was one of the suspects left after kitty, the paste
+  # kitten and KWin were cleared. The pointer interface has no KEY_LEFTSHIFT
+  # (its capability bitmap is buttons only), so `k:` loses nothing.
+  # (Asserted with the stage-1 assertions further down.)
   services.keyd = {
     enable = true;
     keyboards.compx-mouse = {
-      ids = [ "25a7:fa0a" "25a7:fa09" ];
+      ids = [ "k:25a7:fa0a" "k:25a7:fa09" ];
       settings.main = {
         # Spare button by the thumb; firmware sends KEY_LEFTSHIFT.
         leftshift = "f14";
@@ -2735,7 +2745,12 @@ in
         machine drops to an emergency shell at the next boot and writes no
         journal.
       '';
-    }) stage1Fs;
+    }) stage1Fs
+    # The keyd match above (zackees/nixos#87).
+    ++ [{
+      assertion = builtins.all (id: lib.hasPrefix "k:" id) config.services.keyd.keyboards.compx-mouse.ids;
+      message = "keyd compx-mouse ids must be k:-prefixed so keyd never grabs the mouse's pointer interface (zackees/nixos#87)";
+    }];
 
   # Failing loudly instead: a user service that reads this boot's kernel
   # log from the start (so a drive that broke before login is reported at
