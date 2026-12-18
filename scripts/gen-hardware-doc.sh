@@ -27,7 +27,7 @@ $(lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID,MOUNTPOINT)
 
 ## Filesystems in use
 
-$(sudo blkid | grep -E 'nvme|LABEL="root"' | sed 's/^/    /')
+$( (sudo -n blkid 2>/dev/null || blkid) | grep -E 'nvme|LABEL="root"' | sed 's/^/    /')
 
 ## Displays
 
