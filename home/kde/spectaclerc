@@ -6,7 +6,7 @@ highlighterStrokeWidth=10
 
 [ImageSave]
 imageCompressionQuality=95
-lastImageSaveLocation=file:///tmp/nixos-cpu-bar-live.png
+lastImageSaveLocation=file:///home/niteris/.cache/talos-verify/full.png
 preferredImageFormat=jpeg
 translatedScreenshotsFolder=Screenshots
 
@@ -14,5 +14,5 @@ translatedScreenshotsFolder=Screenshots
 translatedScreencastsFolder=Screencasts
 
 [ViewerWindow]
-3 screens: Height=712
+3 screens: Height=687
 3 screens: Width=1313

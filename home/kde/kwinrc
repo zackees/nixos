@@ -929,5 +929,5 @@ PerOutputVirtualDesktops=true
 RollOverDesktops=false
 
 [Xwayland]
-Scale=1.95
+Scale=1
 XwaylandEisNoPromptApps=test_x11_hotkey_layout,cua-driver
