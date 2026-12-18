@@ -1921,6 +1921,7 @@ in
     glaxnimate           # kdenlive embeds it, but this is the standalone app
     ffmpeg-full          # ffmpeg/ffprobe on the CLI; nvenc/nvdec are built in
     mediainfo            # says what is actually in a file when a clip misbehaves
+    v4l-utils            # v4l2-ctl: webcam formats/resolutions and controls
     ladspaPlugins        # swh-plugins; see LADSPA_PATH below
     handbrake            # batch transcoder; `ghb` is the GUI, HandBrakeCLI the
                          # binary the package calls its mainProgram
