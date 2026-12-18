@@ -10,6 +10,10 @@
 let
   talos-bar = inputs.talos-bar.packages.${pkgs.stdenv.hostPlatform.system}.talos-bar;
   talos-searchd = inputs.talos-bar.packages.${pkgs.stdenv.hostPlatform.system}.talos-searchd;
+  # Sticky obligations (talos-hq/talos-bar#64): one VTODO .ics per tax or
+  # compliance deadline, in a git clone of the private zackees/obligations.
+  # The bar's "Due" chip reads it; so does deadlines-notify below.
+  deadlinesRepo = "/home/niteris/dev/obligations";
 in
 {
   environment.systemPackages = [ talos-bar ];
@@ -32,6 +36,7 @@ in
     # (saved in ~/.local/state/talos-bar/screen): the 4K, by connector name,
     # because Qt reports a side monitor as primary.
     environment.TALOS_BAR_SCREEN = "HDMI-A-1";
+    environment.DEADLINES_REPO = deadlinesRepo;
     serviceConfig = {
       ExecStart = "${talos-bar}/bin/talos-bar";
       Restart = "always";
@@ -57,6 +62,49 @@ in
       RestartSec = 3;
     };
   };
+  # Deadline reminders run on their own timer, NOT inside the bar: the bar
+  # exited silently on 2026-10-30 and left the top edge empty all day, and a
+  # tax deadline cannot depend on it being up. `notify` is idempotent and
+  # remembers what it already sent (~/.local/state/talos-deadlines), so a
+  # 5-minute tick costs one directory read. Missed ticks are irrelevant: each
+  # run recomputes every stage from the due dates.
+  systemd.user.services.deadlines-notify = {
+    description = "Desktop reminders for sticky obligations (talos-bar#64)";
+    path = [ "/run/current-system/sw" ];
+    environment.DEADLINES_REPO = deadlinesRepo;
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${talos-bar}/bin/talos-deadlines notify";
+    };
+  };
+  systemd.user.timers.deadlines-notify = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnStartupSec = "1min";
+      OnUnitActiveSec = "5min";
+    };
+  };
+
+  # Pull and push the store, as tasks-sync does for ~/dev/tasks. Every edit
+  # already committed locally; this only publishes it. git's https push
+  # authenticates through gh's credential helper, found on the system PATH.
+  systemd.user.services.deadlines-sync = {
+    description = "Sync ~/dev/obligations with github.com/zackees/obligations";
+    path = [ "/run/current-system/sw" ];
+    environment.DEADLINES_REPO = deadlinesRepo;
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${talos-bar}/bin/talos-deadlines sync";
+    };
+  };
+  systemd.user.timers.deadlines-sync = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "hourly";
+      Persistent = true;
+    };
+  };
+
   # KDE keeps a binding it has stored over the trigger the portal requests, so
   # pin Meta+Space here too (lands at the next login, like every shortcut).
   home-manager.users.niteris.programs.plasma.shortcuts.token_talos_search."talos-search" = "Meta+Space";
