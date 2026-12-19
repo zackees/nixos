@@ -2377,19 +2377,30 @@ in
   # virtual device, which is what voxtype types transcriptions through, so
   # keyd would be remapping voxtype's own output.
   #
-  # And only the KEYBOARD interfaces (`k:`). A bare vendor:product id also
-  # matches the mouse's pointer interface, and keyd then grabs it and
-  # re-emits every click through "keyd virtual pointer" -- its own log warns
-  # its mouse handling is YMMV. That put a remapper with nothing to remap in
-  # the path of every button; when middle-click paste stopped working
-  # (zackees/nixos#87) it was one of the suspects left after kitty, the paste
-  # kitten and KWin were cleared. The pointer interface has no KEY_LEFTSHIFT
-  # (its capability bitmap is buttons only), so `k:` loses nothing.
+  # And never the mouse's POINTER nodes. A bare vendor:product id matches
+  # them, and keyd then grabs them and re-emits every click through "keyd
+  # virtual pointer" -- a remapper with nothing to remap in the path of every
+  # button, and the cause of middle-click paste dying (zackees/nixos#87).
+  # `k:` alone does NOT keep them out, though it reads as if it would: in
+  # keyd 2.6 it means ID_KEYBOARD|ID_KEY, and a node with any button at all
+  # (BTN_LEFT..BTN_EXTRA) has CAP_KEY. The first fix relied on it and keyd
+  # went on grabbing both pointers. So they are excluded by their full id,
+  # listed FIRST because keyd takes the first id that prefix-matches. The
+  # third field is keyd's hash of key count, abs/rel masks and device name --
+  # not the USB port -- so it survives replugging; read it from the
+  # `DEVICE: match` lines in `journalctl -u keyd`, and check the grab with
+  # `evtest /dev/input/eventN` ("grabbed by another process"). The pointer
+  # nodes have no KEY_LEFTSHIFT, so the push-to-talk remap loses nothing.
   # (Asserted with the stage-1 assertions further down.)
   services.keyd = {
     enable = true;
     keyboards.compx-mouse = {
-      ids = [ "k:25a7:fa0a" "k:25a7:fa09" ];
+      ids = [
+        "-25a7:fa0a:361e417d" # "Compx 2.4G Dual Mode Mouse" pointer
+        "-25a7:fa09:161a6f2c" # "Compx 2.4G Wireless Receiver" pointer
+        "k:25a7:fa0a"
+        "k:25a7:fa09"
+      ];
       settings.main = {
         # Spare button by the thumb; firmware sends KEY_LEFTSHIFT.
         leftshift = "f14";
@@ -2749,8 +2760,10 @@ in
     }) stage1Fs
     # The keyd match above (zackees/nixos#87).
     ++ [{
-      assertion = builtins.all (id: lib.hasPrefix "k:" id) config.services.keyd.keyboards.compx-mouse.ids;
-      message = "keyd compx-mouse ids must be k:-prefixed so keyd never grabs the mouse's pointer interface (zackees/nixos#87)";
+      assertion = let ids = config.services.keyd.keyboards.compx-mouse.ids; in
+        lib.take 2 ids == [ "-25a7:fa0a:361e417d" "-25a7:fa09:161a6f2c" ]
+        && builtins.all (id: lib.hasPrefix "k:" id || lib.hasPrefix "-" id) ids;
+      message = "keyd compx-mouse ids must start by excluding the mouse's two pointer nodes, then match only k: ids, so keyd never grabs a pointer (zackees/nixos#87)";
     }];
 
   # Failing loudly instead: a user service that reads this boot's kernel
