@@ -1,12 +1,13 @@
 [Annotations]
-annotationToolType=3
 freehandStrokeWidth=5
 highlighterStrokeColor=170,0,0
 highlighterStrokeWidth=10
+rectangleFillColor=255,0,0,0
+rectangleStrokeColor=255,0,0
 
 [ImageSave]
 imageCompressionQuality=95
-lastImageSaveLocation=file:///home/niteris/.cache/talos-verify/full.png
+lastImageSaveLocation=file:///tmp/slack_active.png
 preferredImageFormat=jpeg
 translatedScreenshotsFolder=Screenshots
 
