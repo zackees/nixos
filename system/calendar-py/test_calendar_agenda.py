@@ -46,12 +46,15 @@ def chosen(feed: Feed) -> str:
     return feed.next.title
 
 
-# The 2026-10-22 shape that left the tab on 10:00 AM: two linkless blocks
-# overlapping Zoom meetings, one of them a two-hour block (times are UTC).
+# The 2026-10-22 shape that left the tab on 10:00 AM: focus and free blocks
+# overlapping Zoom meetings, one of them a two-hour focus block (times are UTC).
 DAY = (
     "DTSTART:20261022T170000Z\nDTEND:20261022T180000Z\nSUMMARY:Standup" + ZOOM,
-    "DTSTART:20261022T170000Z\nDTEND:20261022T190000Z\nSUMMARY:Focus block",
-    "DTSTART:20261022T180000Z\nDTEND:20261022T190000Z\nSUMMARY:Hold",
+    (
+        "DTSTART:20261022T170000Z\nDTEND:20261022T190000Z\n"
+        "SUMMARY:Focus block\nX-GOOGLE-EVENT-TYPE:focusTime"
+    ),
+    "DTSTART:20261022T180000Z\nDTEND:20261022T190000Z\nSUMMARY:Hold\nTRANSP:TRANSPARENT",
     "DTSTART:20261022T190000Z\nDTEND:20261022T200000Z\nSUMMARY:Noon call" + ZOOM,
     "DTSTART:20261022T200000Z\nDTEND:20261022T210000Z\nSUMMARY:One o'clock" + ZOOM,
 )
@@ -113,6 +116,73 @@ class AgendaTests(unittest.TestCase):
         self.assertEqual(chosen(feed), "Noon call")
         assert feed.following is not None  # noqa: S101 -- narrows for the type checker
         self.assertEqual(feed.following.title, "One o'clock")
+
+    def test_opaque_non_zoom_event_counts_as_scheduled_commitment(self) -> None:
+        events = ics(
+            "DTSTART:20261022T170000Z\nDTEND:20261022T180000Z\nSUMMARY:Morning call" + ZOOM,
+            (
+                "DTSTART:20261022T180000Z\nDTEND:20261022T190000Z\n"
+                "SUMMARY:Mike Adams Show\nURL:https://calendar.google.com/event?eid=1"
+            ),
+            "DTSTART:20261022T190000Z\nDTEND:20261022T200000Z\nSUMMARY:Noon call" + ZOOM,
+        )
+        # 10:44 AM during the 10-11 Zoom call: 11:00 AM opaque show is the following commitment.
+        feed = today_agenda(events, at(17, 44))
+        self.assertTrue(feed.live)
+        self.assertEqual(chosen(feed), "Morning call")
+        assert feed.following is not None  # noqa: S101 -- narrows for the type checker
+        self.assertEqual(feed.following.title, "Mike Adams Show")
+        show = next(row for row in feed.events if row.title == "Mike Adams Show")
+        self.assertTrue(show.meeting)
+        self.assertIs(show.link_kind, LinkKind.CALENDAR)
+        self.assertEqual(show.join_url, "")
+        upcoming_meetings = [
+            row.title for row in feed.events if row.status is Status.UPCOMING and row.meeting
+        ]
+        self.assertEqual(upcoming_meetings, ["Mike Adams Show", "Noon call"])
+
+        # 11:15 AM during the opaque non-Zoom show: live and tracks the 12:00 PM call next.
+        mid_show = today_agenda(events, at(18, 15))
+        self.assertTrue(mid_show.live)
+        self.assertEqual(chosen(mid_show), "Mike Adams Show")
+        assert mid_show.following is not None  # noqa: S101 -- narrows for the type checker
+        self.assertEqual(mid_show.following.title, "Noon call")
+
+    def test_transparent_all_day_and_block_types_excluded_from_meetings(self) -> None:
+        call = "DTSTART:20261022T170000Z\nDTEND:20261022T180000Z\nSUMMARY:Morning call" + ZOOM
+        non_bookings = (
+            (
+                "DTSTART:20261022T180000Z\nDTEND:20261022T190000Z\n"
+                "SUMMARY:Free hold\nTRANSP:TRANSPARENT"
+            ),
+            (
+                "DTSTART:20261022T180000Z\nDTEND:20261022T190000Z\n"
+                "SUMMARY:Focus\nX-GOOGLE-EVENT-TYPE:focusTime"
+            ),
+            (
+                "DTSTART:20261022T180000Z\nDTEND:20261022T190000Z\n"
+                "SUMMARY:OOO\nX-GOOGLE-EVENT-TYPE:outOfOffice"
+            ),
+            (
+                "DTSTART:20261022T180000Z\nDTEND:20261022T190000Z\n"
+                "SUMMARY:Office\nX-GOOGLE-EVENT-TYPE:workingLocation"
+            ),
+            "DTSTART;VALUE=DATE:20261022\nDTEND;VALUE=DATE:20261023\nSUMMARY:All day",
+        )
+        feed = today_agenda(ics(call, *non_bookings), at(17, 44))
+        self.assertIsNone(feed.following)
+        for row in feed.events:
+            if row.title != "Morning call":
+                self.assertFalse(row.meeting, row.title)
+
+    def test_overlapping_opaque_block_yields_to_live_zoom_call(self) -> None:
+        events = ics(
+            "DTSTART:20261022T160000Z\nDTEND:20261022T190000Z\nSUMMARY:Long studio hold",
+            "DTSTART:20261022T170000Z\nDTEND:20261022T180000Z\nSUMMARY:Client call" + ZOOM,
+        )
+        feed = today_agenda(events, at(17, 15))
+        self.assertTrue(feed.live)
+        self.assertEqual(chosen(feed), "Client call")
 
     def test_following_needs_a_live_meeting_and_a_near_start(self) -> None:
         self.assertIsNone(today_agenda(ics(*DAY), at(18, 30)).following)  # nothing live
