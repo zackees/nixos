@@ -213,16 +213,19 @@ def build_collector_plan(
         steps.append(
             CollectorStep(
                 "docker-images",
-                [docker, "image", "prune", "-a", "-f", "--filter", f"until={until}"],
+                [docker, "image", "prune", "-f", "--filter", f"until={until}"],
                 best_effort=True,
             )
         )
-        # Docker's `volume prune -a` only removes volumes unreferenced by any
-        # existing container (running or stopped).
+        # Never -a on images or volumes (#92). "Unused" means "no container
+        # right now", which is true of a build between two `docker run --rm -v`
+        # steps, and image `until` is creation time, not last use. Without -a
+        # only dangling images and anonymous volumes go; named volumes and
+        # tagged images belong to whoever made them (bosn's own: bosn-owned).
         steps.append(
             CollectorStep(
                 "docker-volumes",
-                [docker, "volume", "prune", "-a", "-f"],
+                [docker, "volume", "prune", "-f"],
                 best_effort=True,
             )
         )

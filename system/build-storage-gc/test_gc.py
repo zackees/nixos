@@ -58,14 +58,15 @@ class TestBuildStorageGc(unittest.TestCase):
             pressure_cmds,
         )
         self.assertIn(
-            ["/bin/docker", "image", "prune", "-a", "-f", "--filter", "until=24h"],
+            ["/bin/docker", "image", "prune", "-f", "--filter", "until=24h"],
             normal_cmds,
         )
         self.assertIn(
-            ["/bin/docker", "image", "prune", "-a", "-f", "--filter", "until=1h"],
+            ["/bin/docker", "image", "prune", "-f", "--filter", "until=1h"],
             pressure_cmds,
         )
-        self.assertIn(["/bin/docker", "volume", "prune", "-a", "-f"], normal_cmds)
+        self.assertIn(["/bin/docker", "volume", "prune", "-f"], normal_cmds)
+        self.assertIn(["/bin/docker", "volume", "prune", "-f"], pressure_cmds)
         self.assertIn(["/bin/clud", "gc", "prune", "uv-cache"], normal_cmds)
         self.assertIn(["/bin/uv", "cache", "prune"], normal_cmds)
         # Never pass --force to uv cache prune automatically, and strip UV_CACHE_DIR
@@ -74,6 +75,27 @@ class TestBuildStorageGc(unittest.TestCase):
         self.assertEqual(len(uv_steps), 1)
         self.assertNotIn("--force", uv_steps[0].argv)
         self.assertIn("UV_CACHE_DIR", uv_steps[0].env_remove)
+
+    def test_no_step_removes_named_volumes_or_tagged_images(self) -> None:
+        # zackees/nixos#92: a build between two `docker run --rm -v` steps has no
+        # container, so `volume prune -a` / `image prune -a` took its volumes and
+        # local tags. Without -a: anonymous volumes and dangling images only.
+        for free_gib in (400.0, 180.0):
+            plan = gc_runner.build_collector_plan(
+                home=Path("/home/niteris"),
+                tools={"docker": "/bin/docker"},
+                free_gib=free_gib,
+                pressure_floor_gib=250.0,
+            )
+            for step in plan.steps:
+                if step.argv[1] not in ("volume", "image", "system"):
+                    continue
+                self.assertNotEqual(step.argv[1], "system", step.argv)
+                self.assertEqual(step.argv[2], "prune", step.argv)
+                for arg in step.argv[3:]:
+                    self.assertNotEqual(arg, "--all", step.argv)
+                    if arg.startswith("-") and not arg.startswith("--"):
+                        self.assertNotIn("a", arg, step.argv)
 
     def test_missing_optional_tools_are_skipped_cleanly(self) -> None:
         plan = gc_runner.build_collector_plan(
