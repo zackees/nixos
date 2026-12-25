@@ -7,8 +7,8 @@ import org.kde.plasma.plasmoid
 PlasmoidItem {
     id: root
     preferredRepresentation: fullRepresentation
-    toolTipMainText: "CPU usage and cores"
-    toolTipSubText: "Dark → cyan → amber → red as load rises. Click to open Task Manager."
+    toolTipMainText: "CPU usage, pressure and cores"
+    toolTipSubText: "Big bar and grid: CPU busy time (disk wait counts as idle).\nThin bars: share of the last second some task waited for a CPU (left) or for disk (right).\nDark → cyan → amber → red as each rises. Click to open Task Manager."
 
     Plasma5Support.DataSource {
         id: launcher
@@ -20,11 +20,11 @@ PlasmoidItem {
     }
 
     fullRepresentation: MouseArea {
-        implicitWidth: 88
+        implicitWidth: 106
         implicitHeight: 40
-        Layout.minimumWidth: 88
-        Layout.preferredWidth: 88
-        Layout.maximumWidth: 88
+        Layout.minimumWidth: 106
+        Layout.preferredWidth: 106
+        Layout.maximumWidth: 106
         onClicked: launcher.connectSource(
             "/run/current-system/sw/bin/kioclient exec /run/current-system/sw/share/applications/com.tmog.taskmanager.desktop")
 
@@ -32,7 +32,7 @@ PlasmoidItem {
             id: heatmap
             anchors.centerIn: parent
             height: Math.min(40, parent.height)
-            width: height * 2
+            width: height * 2.45  // the frame is 196x80
             asynchronous: true
             cache: false
             retainWhileLoading: true

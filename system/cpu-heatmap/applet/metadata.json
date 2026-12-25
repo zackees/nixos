@@ -4,7 +4,7 @@
   "KPlugin": {
     "Id": "org.niteris.cpu-heatmap",
     "Name": "CPU Core Heatmap",
-    "Description": "An 8×8 overview of physical CPU core utilization",
+    "Description": "Total CPU busy time, CPU and disk pressure, and an 8×8 physical-core heatmap",
     "Icon": "utilities-system-monitor",
     "Category": "System Information",
     "Version": "1.0"
