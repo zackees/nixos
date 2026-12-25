@@ -106,11 +106,10 @@ eager_pause_flush_ms = 300
 # paste binding in kitty and the standard paste shortcut in GUI text fields.
 mode = "paste"
 # The local capture-timing patch runs this synchronously before the start cue
-# and before opening the microphone. A tiny POSIX sh wrapper polls the 1-byte
-# levels.ducked flag written by the resident voxtype-ducking.service watcher
-# (~5 ms hot path) and only execs `uv run ... voxtype-ducking.py --prepare` if
-# the watcher does not answer in 300 ms.
-pre_recording_command = "/home/niteris/.local/libexec/voxtype-duck-wait.sh"
+# and before opening the microphone. A tiny libc-only C client signals the
+# pre-loaded native libpipewire daemon (`voxtype-duckd`, <3 ms end-to-end even
+# under heavy build load) and exits 0 immediately if ducking is stopped.
+pre_recording_command = "/run/current-system/sw/bin/voxtype-duck-ctl --prepare"
 paste_keys = "shift+insert"
 # Short settle delay after wl-copy before ydotool injects Shift+Insert
 # (default when unset/0 is 100 ms; 25 ms trims 75 ms off every paste).
@@ -126,8 +125,10 @@ click_to_focus_method = "activate"
 click_to_focus_delay_ms = 50
 # Immediately select the hovered Kitty split on release and capture its pane ID,
 # then recall that exact pane (and tab) right after KWin recalls the OS window.
-focus_capture_command = "/home/niteris/.local/libexec/voxtype-focus/kitty_pane.sh capture"
-focus_recall_command = "/home/niteris/.local/libexec/voxtype-focus/kitty_pane.sh recall"
+# Direct abstract-socket C helper avoids spawning `sh` + the 20 MB Go `kitten`
+# binary on every dictation (~2-8 ms vs 86-264 ms under load).
+focus_capture_command = "/run/current-system/sw/bin/voxtype-kitty-pane capture"
+focus_recall_command = "/run/current-system/sw/bin/voxtype-kitty-pane recall"
 # If switched back to type mode, pin the driver: the default tries wtype,
 # whose virtual keyboard protocol KWin does not implement. Voxtype's check
 # only verifies installation, so name ydotool explicitly for that mode.

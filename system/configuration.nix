@@ -1112,6 +1112,7 @@ in
       ./go-runner.nix
       ./shader-wallpaper.nix
       ./voxtype-popups.nix
+      ./voxtype-fast.nix
       ./chromium-cdp.nix
       ./rustdesk.nix
       ./priority-guard.nix
@@ -2536,7 +2537,7 @@ in
   # Lets this user's services ask for nice values down to -10. The user
   # manager inherits RLIMIT_NICE from this unit, and the default of 0 is
   # why `Nice` in a user unit used to be silently ineffective.
-  systemd.services."user@".serviceConfig.LimitNICE = "-10";
+  systemd.services."user@".serviceConfig.LimitNICE = "-11";
   # Only explicitly opted-in services may use it. Every other user unit -- and so the whole
   # graphical session -- is held back at 0. Without this, Chromium sees the
   # raised RLIMIT_NICE and renices itself to -8 (Brave, and Hermes's headless

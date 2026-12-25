@@ -84,6 +84,17 @@ BUILD_TOOLS = {
     "cargo-clippy", "soldr-broker", "zccache-soldr", "dylint-driver-r",
     "nix", "nix-build", "nextest", "cargo-nextest", "uv-build",
 }
+# Real-time desktop / dictation / audio control-plane processes kept at
+# nice -10 (non-RT threads only; RT threads like data-loop.0 are untouched,
+# and threads already below -10 like PipeWire's -11 main loop stay untouched).
+# Enforcing this from root applies immediately on switch without waiting for
+# user@1000.service to reload LimitNICE at next login.
+INTERACTIVE_BOOST = {
+    ".voxtype-wrappe", "voxtype", "voxtype-osd-gtk", "voxtype-duckd",
+    ".voxtype-popup-", "voxtype-popup",
+    "pipewire", "wireplumber", "pipewire-pulse",
+    "dbus-broker", "kwin_wayland",
+}
 # Agent harnesses: everything under one of these is batch work.
 AGENTS = {"clud", "claude", "codex"}
 NICE_AGENT = 19
@@ -283,7 +294,8 @@ def main() -> None:
                     continue
                 is_zoom = mine and exe.startswith("/opt/zoom/")
                 is_snap = mine and "-spectacle-" in exe
-                is_agent = pid in agents and not (is_zoom or is_snap)
+                is_boost = mine and (name in INTERACTIVE_BOOST or "-voxtype-popup-" in exe)
+                is_agent = pid in agents and not (is_zoom or is_snap or is_boost)
                 if restore and is_agent and not tool:
                     for t in tids:
                         try:
@@ -310,10 +322,11 @@ def main() -> None:
                                 if "/app-Zoom@" not in cgroup:
                                     zoom_fixed += 1
                             continue
-                        if is_snap:
-                            if os.sched_getscheduler(tid) == os.SCHED_IDLE:
+                        if is_snap or is_boost:
+                            policy = os.sched_getscheduler(tid)
+                            if policy in (os.SCHED_IDLE, os.SCHED_BATCH):
                                 os.sched_setscheduler(tid, os.SCHED_OTHER, os.sched_param(0))
-                            if ni > NICE_ZOOM:
+                            if policy in (os.SCHED_OTHER, os.SCHED_IDLE, os.SCHED_BATCH) and ni > NICE_ZOOM:
                                 os.setpriority(os.PRIO_PROCESS, tid, NICE_ZOOM)
                             continue
                         if is_agent and ni < NICE_AGENT:

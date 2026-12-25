@@ -19,17 +19,48 @@ let
   # Voxtype's existing binary wrapper prepends libnotify to PATH. Replace only
   # that direct reference, retaining its CUDA setup and avoiding a Rust rebuild.
   # replaceDirectDependencies requires the replacement to keep the same name.
-  notify = pkgs.runCommand pkgs.libnotify.name { } ''
-    mkdir -p $out/bin
-    for entry in ${pkgs.libnotify}/*; do
-      [ "$(basename "$entry")" = bin ] || ln -s "$entry" $out/
-    done
-    cat > $out/bin/notify-send <<'NOTIFY'
-    #!${pkgs.runtimeShell}
-    exec ${python}/bin/python3 ${./voxtype-popup.py} --send "$@"
-    NOTIFY
-    chmod +x $out/bin/notify-send
-  '';
+  # Use a tiny libc-only C binary instead of cold-starting Python3 (which cost
+  # 213-392 ms per notification under build load).
+  notify = pkgs.stdenv.mkDerivation {
+    name = pkgs.libnotify.name;
+    dontUnpack = true;
+    buildPhase = ''
+      $CC -O2 -Wall -Wextra -Werror ${./voxtype-notify-send.c} -o notify-send
+    '';
+    doCheck = true;
+    checkInputs = [ pkgs.python3 ];
+    checkPhase = ''
+      python3 - <<'PY'
+      import json, os, socket, subprocess, threading
+      sname = f"voxtype-popup-ut-{os.getpid()}"
+      s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+      s.bind("\0" + sname)
+      s.settimeout(2.0)
+      got = []
+      def rx():
+          got.append(json.loads(s.recv(65536).decode()))
+      th = threading.Thread(target=rx)
+      th.start()
+      r = subprocess.run(
+          ["./notify-send", "-a", "Voxtype", "-u", "low", "-t", "4000", "-p", "Recording Stopped", 'Text "ok"\nline2'],
+          env=dict(os.environ, VOXTYPE_POPUP_SOCK=sname),
+          capture_output=True, text=True,
+      )
+      th.join()
+      s.close()
+      assert r.returncode == 0 and r.stdout.strip() == "1", (r.returncode, r.stdout)
+      assert got == [{"title": "Recording Stopped", "body": 'Text "ok"\nline2', "timeout": 4000}], got
+      print("voxtype notify-send test passed")
+      PY
+    '';
+    installPhase = ''
+      mkdir -p $out/bin
+      for entry in ${pkgs.libnotify}/*; do
+        [ "$(basename "$entry")" = bin ] || ln -s "$entry" $out/
+      done
+      install -Dm755 notify-send $out/bin/notify-send
+    '';
+  };
   voxtype = pkgs.replaceDirectDependencies {
     drv = pkgs.voxtype;
     replacements = [{ oldDependency = pkgs.libnotify; newDependency = notify; }];
@@ -44,6 +75,12 @@ in {
       ExecStart = "${popup}/bin/voxtype-popup";
       Restart = "on-failure";
       RestartSec = 2;
+      Nice = -10;
+      LimitNICE = "-10";
+      CPUWeight = 10000;
+      IOWeight = 10000;
+      MemoryMin = "128M";
+      MemoryLow = "192M";
     };
   };
   systemd.user.services.voxtype = {
