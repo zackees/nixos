@@ -41,10 +41,14 @@ EGL = ("__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS",
 OCL = ("OCL_ICD_VENDORS", "/run/opengl-driver/etc/OpenCL/vendors")
 PROFILES = [
     {   # rank 0: GPU rendering via XWayland (native Wayland drew the camera
-        # black on NVIDIA), GPU OpenCL effects.
+        # black on NVIDIA), GPU OpenCL effects, and KWin native titlebars
+        # (showSystemTitlebar=false uses QML DragHandler -> startSystemMove()
+        # over XWayland, which loses ButtonRelease/EnterNotify on fast/mixed-DPI
+        # drags and leaves Zoom stuck; see zackees/nixos#88).
         "name": "gpu-xwayland", "gpu": True,
         "env": [EGL, OCL],
-        "conf": {"xwayland": "true", "enablegpucomputeutilization": "true",
+        "conf": {"xwayland": "true", "showSystemTitlebar": "true",
+                 "enablegpucomputeutilization": "true",
                  "enablehardwareaccforvideosend": "true",
                  "enablehardwareaccforvideoreceive": "true"},
     },
@@ -52,7 +56,8 @@ PROFILES = [
         # in for months before the GPU work.
         "name": "safe-software", "gpu": False,
         "env": [("LIBGL_ALWAYS_SOFTWARE", "1")],
-        "conf": {"xwayland": "true", "enablegpucomputeutilization": "false",
+        "conf": {"xwayland": "true", "showSystemTitlebar": "true",
+                 "enablegpucomputeutilization": "false",
                  "enablehardwareaccforvideosend": "false",
                  "enablehardwareaccforvideoreceive": "false"},
     },

@@ -14,6 +14,7 @@ let
   # rebuild rather than the next meeting.
   tested = pkgs.runCommand "zoom-guard-tests" { } ''
     cp ${./zoom-guard/zoom_guard.py} zoom_guard.py
+    cp ${./zoom-guard/zoom-launch.sh} zoom-launch.sh
     cp ${./zoom-guard/test_zoom_guard.py} test_zoom_guard.py
     ${pkgs.python3}/bin/python3 test_zoom_guard.py > $out
   '';

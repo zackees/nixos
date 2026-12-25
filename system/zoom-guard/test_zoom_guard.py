@@ -120,6 +120,26 @@ def test_good_run_clears_rank_failures():
     assert a == "ok" and s["failures"] == [] and s["good_at"] == 1100
 
 
+def test_show_system_titlebar_enabled_in_all_profiles():
+    for profile in g.PROFILES:
+        assert profile["conf"].get("xwayland") == "true", profile["name"]
+        assert profile["conf"].get("showSystemTitlebar") == "true", profile["name"]
+
+
+def test_launcher_default_matches_rank0_profile():
+    launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zoom-launch.sh")
+    with open(launcher) as f:
+        text = f.read()
+    start = text.index("default='") + len("default='")
+    end = text.index("'", start)
+    default_lines = text[start:end].splitlines()
+    p0 = g.PROFILES[0]
+    expected = [f"PROFILE {p0['name']} 0"]
+    expected += [f"ENV {k} {v}" for k, v in p0["env"]]
+    expected += [f"CONF {k} {v}" for k, v in p0["conf"].items()]
+    assert default_lines == expected, (default_lines, expected)
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

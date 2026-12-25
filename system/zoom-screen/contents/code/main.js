@@ -10,7 +10,7 @@ function isZoom(w) {
 }
 
 function place(w) {
-    if (!w || w.deleted || w.fullScreen) return;
+    if (!w || w.deleted || w.fullScreen || !w.normalWindow || !w.managed) return;
     const out = workspace.screens.find(s => s.name === TARGET);
     if (!out || w.output === out) return;
     workspace.sendClientToScreen(w, out);
@@ -31,7 +31,7 @@ function place(w) {
 }
 
 workspace.windowAdded.connect(function (w) {
-    if (!isZoom(w) || w.specialWindow || w.popupWindow) return;
+    if (!isZoom(w) || !w.normalWindow || !w.managed || w.specialWindow || w.popupWindow) return;
     place(w);
     // Zoom repositions its own windows just after mapping them; check again.
     const t = new QTimer();

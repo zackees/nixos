@@ -14,11 +14,16 @@
 #     (2026-11-02); /run/opengl-driver is visible inside the sandbox.
 #   xwayland: native Wayland drew the camera self-view black on NVIDIA's
 #     GLES path (2026-11-03); XWayland uses desktop GL, still the GPU.
+#   showSystemTitlebar: with CSD (false) under XWayland + KWin Wayland,
+#     Zoom's QML DragHandler -> startSystemMove() loses ButtonRelease/EnterNotify
+#     when the pointer drops outside the frameless bounds and leaves the window
+#     stuck until maximize + unmaximize; native KWin titlebars bypass it (#88).
 #   enablehardwareacc*: inert on Linux (no NVENC backend), set in case.
 default='PROFILE gpu-xwayland 0
 ENV __EGL_EXTERNAL_PLATFORM_CONFIG_DIRS /run/opengl-driver/share/egl/egl_external_platform.d
 ENV OCL_ICD_VENDORS /run/opengl-driver/etc/OpenCL/vendors
 CONF xwayland true
+CONF showSystemTitlebar true
 CONF enablegpucomputeutilization true
 CONF enablehardwareaccforvideosend true
 CONF enablehardwareaccforvideoreceive true'
