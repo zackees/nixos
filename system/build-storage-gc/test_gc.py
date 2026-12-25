@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import socket
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -75,6 +78,124 @@ class TestBuildStorageGc(unittest.TestCase):
         self.assertEqual(len(uv_steps), 1)
         self.assertNotIn("--force", uv_steps[0].argv)
         self.assertIn("UV_CACHE_DIR", uv_steps[0].env_remove)
+
+    def test_open_files_environment_and_sockets_count_as_use(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            root = Path(td)
+            names = ["fd", "env", "sock", "map"]
+            for name in names:
+                (root / name).mkdir()
+            (root / "map" / "lib").write_bytes(b"x" * 4096)
+            server = socket.socket(socket.AF_UNIX)
+            child = None
+            try:
+                server.bind(str(root / "sock" / "s"))
+                code = (
+                    "import mmap,sys\n"
+                    "held = open(sys.argv[1], 'w')\n"
+                    "with open(sys.argv[2], 'rb') as f:\n"
+                    "    m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)\n"
+                    "print('ready', flush=True)\n"
+                    "sys.stdin.read()\n"
+                )
+                # argv is relative to cwd=/, so only fd/maps/environ can tell.
+                child = subprocess.Popen(
+                    [sys.executable, "-c", code,
+                     os.path.relpath(root / "fd" / "f", "/"),
+                     os.path.relpath(root / "map" / "lib", "/")],
+                    cwd="/",
+                    env={**os.environ, "SCRATCH_HOME": str(root / "env")},
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                )
+                assert child.stdout is not None
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                use = gc_runner.collect_process_use()
+                for name in names:
+                    self.assertTrue(
+                        gc_runner._is_referenced(root / name, use.markers), name
+                    )
+            finally:
+                server.close()
+                if child is not None:
+                    child.communicate(timeout=30)
+
+    def _fake_process(self, proc: Path, pid: str, comm: str, state: str = "S") -> None:
+        entry = proc / pid
+        (entry / "fd").mkdir(parents=True)
+        uid = os.getuid()
+        (entry / "status").write_text(
+            f"Name:\t{comm}\nState:\t{state} (x)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+        )
+        for name in ("cmdline", "environ", "maps"):
+            (entry / name).write_bytes(b"")
+        for name in ("cwd", "root", "exe"):
+            os.symlink("/", entry / name)
+        (entry / "environ").chmod(0)
+
+    def test_unreadable_own_process_means_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proc = Path(td)
+            (proc / "net").mkdir()
+            (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n")
+            # A zombie holds nothing; the session's non-dumpable daemons are named.
+            self._fake_process(proc, "10", "git", state="Z")
+            self._fake_process(proc, "11", "(sd-pam)")
+            self.assertEqual(gc_runner.collect_process_use(proc_root=proc).unknown, [])
+            self._fake_process(proc, "12", "mystery")
+            self.assertEqual(
+                gc_runner.collect_process_use(proc_root=proc).unknown, ["mystery(12)"]
+            )
+            (proc / "net" / "unix").unlink()
+            self.assertIn(
+                "net/unix", gc_runner.collect_process_use(proc_root=proc).unknown
+            )
+
+    def test_sweep_keeps_what_is_unknown_or_taken_into_use(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "soldr-x"
+            aside_names: list[str] = []
+
+            def sweep(scans):
+                feed = iter(scans)
+
+                def scan():
+                    aside_names.extend(p.name for p in root.iterdir())
+                    return next(feed)
+
+                return gc_runner.sweep_idle_scratch(
+                    tmp_root=root,
+                    cache_root=root / "absent",
+                    scan=scan,
+                    idle_hours=12.0,
+                    now=time.time() + 100 * 3600,
+                    dry_run=False,
+                    uid=os.getuid(),
+                )
+
+            target.mkdir()
+            (target / "work").write_text("x")
+            idle = gc_runner.ProcessUse(markers=set())
+            used = gc_runner.ProcessUse(markers={str(target)})
+            unknown = gc_runner.ProcessUse(markers=set(), unknown=["mystery(12)"])
+
+            res = sweep([unknown])
+            self.assertEqual((res.removed, res.skipped_unknown), ([], [target]))
+            # Taken into use after the first scan: left where it is.
+            res = sweep([idle, used])
+            self.assertEqual((res.removed, res.skipped_active), ([], [target]))
+            # Taken into use during the rename: put back under its own name.
+            aside_names.clear()
+            res = sweep([idle, idle, used])
+            self.assertEqual((res.removed, res.skipped_active), ([], [target]))
+            self.assertIn("soldr-x.gc-removing", aside_names)
+            self.assertEqual([p.name for p in root.iterdir()], ["soldr-x"])
+            self.assertEqual((target / "work").read_text(), "x")
+
+            res = sweep([idle, idle, idle])
+            self.assertEqual((res.removed, res.failed), ([target], []))
+            self.assertEqual(list(root.iterdir()), [])
 
     def test_no_step_removes_named_volumes_or_tagged_images(self) -> None:
         # zackees/nixos#92: a build between two `docker run --rm -v` steps has no
@@ -176,7 +297,7 @@ class TestBuildStorageGc(unittest.TestCase):
             dry = gc_runner.sweep_idle_scratch(
                 tmp_root=tmp_dir,
                 cache_root=cache_dir,
-                active_markers={str(active_tmp)},
+                scan=lambda: gc_runner.ProcessUse(markers={str(active_tmp)}),
                 idle_hours=12.0,
                 now=now,
                 dry_run=True,
@@ -193,7 +314,7 @@ class TestBuildStorageGc(unittest.TestCase):
             res = gc_runner.sweep_idle_scratch(
                 tmp_root=tmp_dir,
                 cache_root=cache_dir,
-                active_markers={str(active_tmp)},
+                scan=lambda: gc_runner.ProcessUse(markers={str(active_tmp)}),
                 idle_hours=12.0,
                 now=now,
                 dry_run=False,
