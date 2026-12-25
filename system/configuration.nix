@@ -1995,6 +1995,9 @@ in
     # Keep interactive shells, editors, and GUI tools pointed at the canonical
     # Hermes state directory instead of falling back to ~/.hermes (#84).
     HERMES_HOME = "/home/niteris/dev/hermes";
+    # Default concurrent clud instance cap across login/interactive shells,
+    # editors, and GUI sessions.
+    CLUD_MAX_INSTANCES = "128";
   };
 
   # Cover services too: PAM/login shell variables alone do not reach every
@@ -3935,6 +3938,14 @@ in
         launcherGroups.chat-launcher;
       home.file.".local/share/plasma/plasmoids/org.niteris.tools-launcher".source =
         launcherGroups.tools-launcher;
+
+      # Mirror the default into ~/.config/environment.d (sourced by ~/.profile,
+      # ~/.bash_profile, ~/.bashrc, and systemd-environment-d-generator) so
+      # shells started inside an already-running Plasma session pick it up
+      # immediately while preserving any explicit caller override.
+      xdg.configFile."environment.d/60-clud-default.conf".text = ''
+        CLUD_MAX_INSTANCES=''${CLUD_MAX_INSTANCES:-128}
+      '';
 
       programs.plasma = {
         enable = true;
