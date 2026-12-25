@@ -14,6 +14,7 @@ windows fire.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 import fnmatch
@@ -46,6 +47,22 @@ TMP_SCRATCH_PATTERNS: tuple[str, ...] = (
     "forge-ci-*",
     "fbuild-install-*",
     "obs-*-checklist",
+)
+
+# Suffix of a scratch dir renamed aside for removal; a leftover (crash, failed
+# removal) is swept again by a later run.
+ASIDE_SUFFIX = ".gc-removing"
+
+# Our own processes that are non-dumpable by design, so their environ, maps and
+# cwd are never readable. Without this list they would make every directory
+# "unknown" for as long as the desktop session runs. Names are `status` Name:
+# values (at most 15 characters); what is readable of them still counts.
+OPAQUE_SESSION_PROCESSES: tuple[str, ...] = (
+    "systemd",
+    "(sd-pam)",
+    ".kwin_wayland-w",
+    "fusermount3",
+    ".polkit-kde-aut",
 )
 
 # Protected /tmp prefixes never touched under any circumstance.
@@ -94,6 +111,8 @@ class ScratchSweepResult:
     removed: list[Path] = field(default_factory=list)
     skipped_active: list[Path] = field(default_factory=list)
     skipped_recent: list[Path] = field(default_factory=list)
+    skipped_unknown: list[Path] = field(default_factory=list)
+    unknown: set[str] = field(default_factory=set)
     failed: list[tuple[Path, str]] = field(default_factory=list)
 
 
@@ -258,32 +277,110 @@ def build_collector_plan(
     )
 
 
-def collect_active_process_markers(self_pid: int | None = None) -> set[str]:
-    """Return paths and command-line blobs from live processes for safety checks."""
+@dataclass
+class ProcessUse:
+    """What live processes hold. `unknown` lists what could not be inspected;
+    while it is non-empty no directory can be called unused."""
+
+    markers: set[str]
+    unknown: list[str] = field(default_factory=list)
+
+
+_GONE = (FileNotFoundError, ProcessLookupError)
+
+
+def _inspect_process(entry: Path, markers: set[str]) -> bool:
+    """Add what one process holds to `markers`; False if part was unreadable.
+    A process or descriptor that vanished meanwhile holds nothing."""
+    complete = True
+    for name in ("cwd", "root", "exe"):
+        try:
+            markers.add(os.readlink(entry / name))
+        except _GONE:
+            pass
+        except OSError:
+            complete = False
+    for name in ("cmdline", "environ", "maps"):
+        try:
+            raw = (entry / name).read_bytes()
+        except _GONE:
+            continue
+        except OSError:
+            complete = False
+            continue
+        text = os.fsdecode(raw)
+        if name == "maps":
+            for line in text.splitlines():
+                parts = line.split(None, 5)
+                if len(parts) == 6 and parts[5].startswith("/"):
+                    markers.add(parts[5])
+        elif text:
+            markers.add(text.replace("\x00", " "))
+    try:
+        descriptors = list((entry / "fd").iterdir())
+    except _GONE:
+        descriptors = []
+    except OSError:
+        descriptors = []
+        complete = False
+    for descriptor in descriptors:
+        try:
+            markers.add(os.readlink(descriptor))
+        except _GONE:
+            pass
+        except OSError:
+            complete = False
+    return complete
+
+
+def collect_process_use(
+    self_pid: int | None = None, proc_root: Path = Path("/proc")
+) -> ProcessUse:
+    """Paths, command lines, environments and bound sockets of live processes.
+
+    Only our own processes can make the result unknown: other users' are never
+    readable (and cannot enter our 0700 scratch dirs, root aside)."""
     if self_pid is None:
         self_pid = os.getpid()
-    markers: set[str] = set()
-    proc_root = Path("/proc")
-    if not proc_root.is_dir():
-        return markers
-    for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
-            continue
-        if int(entry.name) == self_pid:
+    use = ProcessUse(markers=set())
+    uid = os.getuid()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return ProcessUse(markers=set(), unknown=[str(proc_root)])
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) == self_pid:
             continue
         try:
-            cwd = os.readlink(entry / "cwd")
-            if cwd:
-                markers.add(cwd)
+            status = os.fsdecode((entry / "status").read_bytes())
+        except _GONE:
+            continue
         except OSError:
-            pass
-        try:
-            raw = (entry / "cmdline").read_bytes()
-            if raw:
-                markers.add(raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore"))
-        except OSError:
-            pass
-    return markers
+            use.unknown.append(f"pid {entry.name}")
+            continue
+        info = dict(
+            line.split(":\t", 1) for line in status.splitlines() if ":\t" in line
+        )
+        if info.get("State", "").startswith(("Z", "X")):
+            continue
+        name = info.get("Name", "?")
+        ours = str(uid) in info.get("Uid", str(uid)).split()
+        complete = _inspect_process(entry, use.markers)
+        if ours and not complete and name not in OPAQUE_SESSION_PROCESSES:
+            # It may simply have exited between two reads.
+            if (entry / "status").exists():
+                use.unknown.append(f"{name}({entry.name})")
+    # Bound unix sockets; a descriptor only says "socket:[inode]".
+    try:
+        table = os.fsdecode((proc_root / "net/unix").read_bytes())
+    except OSError:
+        use.unknown.append("net/unix")
+    else:
+        for line in table.splitlines()[1:]:
+            parts = line.split(None, 7)
+            if len(parts) == 8 and parts[7].startswith("/"):
+                use.markers.add(parts[7])
+    return use
 
 
 def _matches_any(name: str, patterns: tuple[str, ...]) -> bool:
@@ -348,11 +445,36 @@ def _remove_tree_safely(path: Path) -> None:
     shutil.rmtree(path, onexc=on_exc)
 
 
+def _still_unused(
+    path: Path,
+    names: tuple[Path, ...],
+    scan: Callable[[], ProcessUse],
+    cutoff: float,
+    result: ScratchSweepResult,
+    entry: Path,
+) -> bool:
+    """Scan now; record in `result` why `entry` (currently at `path`, known to
+    processes by any of `names`) must be kept, if it must."""
+    use = scan()
+    if any(_is_referenced(name, use.markers) for name in names):
+        result.skipped_active.append(entry)
+        return False
+    if use.unknown:
+        result.unknown.update(use.unknown)
+        result.skipped_unknown.append(entry)
+        return False
+    newest = _newest_mtime(path)
+    if newest is None or newest > cutoff:
+        result.skipped_recent.append(entry)
+        return False
+    return True
+
+
 def sweep_idle_scratch(
     *,
     tmp_root: Path,
     cache_root: Path,
-    active_markers: set[str],
+    scan: Callable[[], ProcessUse],
     idle_hours: float,
     now: float,
     dry_run: bool,
@@ -373,11 +495,13 @@ def sweep_idle_scratch(
             entries = sorted(root.iterdir(), key=lambda p: p.name)
         except OSError:
             continue
+        # One scan selects the candidates; each removal scans again.
+        first = scan()
         for entry in entries:
             name = entry.name
             if any(name.startswith(pref) for pref in protected_prefixes):
                 continue
-            if not _matches_any(name, allow_patterns):
+            if not _matches_any(name, (*allow_patterns, f"*{ASIDE_SUFFIX}")):
                 continue
             try:
                 st = entry.lstat()
@@ -385,18 +509,33 @@ def sweep_idle_scratch(
                 continue
             if st.st_uid != uid or entry.is_symlink() or not entry.is_dir():
                 continue
-            if _is_referenced(entry, active_markers):
-                result.skipped_active.append(entry)
-                continue
-            newest = _newest_mtime(entry)
-            if newest is None or newest > cutoff:
-                result.skipped_recent.append(entry)
+            if not _still_unused(entry, (entry,), lambda: first, cutoff, result, entry):
                 continue
             result.candidates.append(entry)
             if dry_run:
                 continue
+            if not _still_unused(entry, (entry,), scan, cutoff, result, entry):
+                continue
+            aside = entry
+            if not name.endswith(ASIDE_SUFFIX):
+                aside = entry.with_name(name + ASIDE_SUFFIX)
             try:
-                _remove_tree_safely(entry)
+                if aside != entry:
+                    if aside.exists():
+                        raise FileExistsError(f"{aside} already exists")
+                    entry.rename(aside)
+                # Descriptors and cwds follow the rename; command lines and
+                # environments still say the old name.
+                if not _still_unused(aside, (entry, aside), scan, cutoff, result, entry):
+                    if aside != entry:
+                        if entry.exists():
+                            result.failed.append(
+                                (aside, f"in use; {entry} was recreated")
+                            )
+                        else:
+                            aside.rename(entry)
+                    continue
+                _remove_tree_safely(aside)
                 result.removed.append(entry)
             except OSError as exc:
                 result.failed.append((entry, str(exc)))
@@ -496,11 +635,10 @@ def main(argv: list[str] | None = None) -> int:
             status = 1
 
     if plan.pressure or args.sweep_scratch:
-        active = collect_active_process_markers()
         sweep = sweep_idle_scratch(
             tmp_root=Path("/tmp"),
             cache_root=home / ".cache",
-            active_markers=active,
+            scan=collect_process_use,
             idle_hours=args.scratch_idle_hours,
             now=time.time(),
             dry_run=args.dry_run,
@@ -509,9 +647,16 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"scratch-sweep: candidates={len(sweep.candidates)} "
             f"removed={len(sweep.removed)} skipped_active={len(sweep.skipped_active)} "
-            f"skipped_recent={len(sweep.skipped_recent)} failed={len(sweep.failed)}",
+            f"skipped_recent={len(sweep.skipped_recent)} "
+            f"skipped_unknown={len(sweep.skipped_unknown)} failed={len(sweep.failed)}",
             flush=True,
         )
+        if sweep.unknown:
+            print(
+                f"  cannot inspect, so nothing is unused: {', '.join(sorted(sweep.unknown))}",
+                file=sys.stderr,
+                flush=True,
+            )
         for path in sweep.removed:
             print(f"  removed: {path}", flush=True)
         for path, err in sweep.failed:
