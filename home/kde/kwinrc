@@ -23,7 +23,7 @@ Name_4=Clud
 Name_5=FastLED
 Name_6=zach vorhies
 Name_7=talos-hq
-Name_8=Kernal-api
+Name_8=hermes
 Name_9=obs-rust
 Number=13
 Rows=1
@@ -929,5 +929,5 @@ PerOutputVirtualDesktops=true
 RollOverDesktops=false
 
 [Xwayland]
-Scale=1.95
+Scale=1
 XwaylandEisNoPromptApps=test_x11_hotkey_layout,cua-driver,xdotool

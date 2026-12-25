@@ -1,6 +1,6 @@
 {
   "backend": {
-    "default": "codex"
+    "default": "claude"
   },
   "cache": {
     "max_bytes": 34359738368,
@@ -33,7 +33,7 @@
     "pr_wait_fail_fast": true
   },
   "harness": {
-    "default": "antigravity"
+    "default": "default"
   },
   "hook_health": {
     "auto_fix_hooks": false
@@ -50,7 +50,7 @@
     }
   },
   "launcher": {
-    "last_harness": "antigravity"
+    "last_harness": "claude"
   },
   "shell": {
     "disable_powershell": false
