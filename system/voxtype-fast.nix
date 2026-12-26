@@ -192,13 +192,29 @@ let
       MemoryMin=512M
       MemoryLow=768M
     '';
+
+  # Keep xdg-desktop-portal responsive under load and recycle cleanly if a
+  # multi-day GLib GSource leak ever recurs (#91: previously grew to 80.7 GiB
+  # peak / 34.5 GiB RSS and stalled session D-Bus portal callers for 25-75 s).
+  xdgPortalHygieneDropin = pkgs.writeTextDir
+    "lib/systemd/user/xdg-desktop-portal.service.d/90-hygiene.conf" ''
+      [Service]
+      CPUWeight=10000
+      MemoryHigh=512M
+      MemoryMax=1G
+      Restart=on-failure
+      RestartSec=1
+    '';
 in
 {
   environment.systemPackages = [
     voxtypeDuckingNative
     voxtypeKittyPane
   ];
-  systemd.packages = [ kwinPriorityDropin ];
+  systemd.packages = [
+    kwinPriorityDropin
+    xdgPortalHygieneDropin
+  ];
 
   # Hierarchical cgroup v2 memory.min / memory.low protection (on this 251 GiB
   # host, protecting ~4 GiB keeps the entire dictation + audio + compositor

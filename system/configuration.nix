@@ -1550,6 +1550,17 @@ in
     # accepted silently and ignored (module-rt.c "Config override").
     "module.rt.args"."rtportal.enabled" = false;
   };
+  # Cover PipeWire clients too (ALSA libasound_module_pcm_pipewire, voxtype via
+  # cpal, pw-record, browsers, etc.; #91). Without this, every client open/close
+  # spawns module-rt and blocks snd_pcm_close() on 3x 25s synchronous D-Bus
+  # property calls to org.freedesktop.portal.Realtime (up to 75s when the portal
+  # is busy/wedged), and the portal rejects non-sandboxed callers anyway.
+  services.pipewire.extraConfig.client."10-rt-no-portal" = {
+    "module.rt.args"."rtportal.enabled" = false;
+  };
+  services.pipewire.extraConfig.jack."10-rt-no-portal" = {
+    "module.rt.args"."rtportal.enabled" = false;
+  };
   services.pipewire = {
     enable = true;
     alsa.enable = true;
@@ -3419,49 +3430,12 @@ in
     '';
   };
 
-  # soldr's wheel, built here by maturin, vendors liblzma into
-  # site-packages/soldr.libs under a hashed name and finds it through an
-  # RPATH of `$ORIGIN/../soldr.libs`. soldr then hardlinks that same binary
-  # into ~/.soldr-dev/v<version>/shims/rustc, where $ORIGIN/.. is the version
-  # directory and holds no soldr.libs, so every `soldr cargo` dies with
-  # `liblzma-<hash>.so.5: cannot open shared object file` (0.9.23,
-  # 2026-09-25). Only a /lib64 loader consults nix-ld, and this binary's
-  # loader is a store glibc, so the fix is again a symlink where $ORIGIN
-  # points. The path unit reruns it when soldr creates a new version dir;
-  # the first build in a brand-new one can still race it. The real fix
-  # belongs in soldr's shim materialization.
-  systemd.user.services.soldr-shim-libs = {
-    description = "Symlink soldr.libs into every soldr version dir";
-    wantedBy = [ "default.target" ];
-    # The path unit watches the same directories this script writes shims into,
-    # so the run re-triggers itself: five times in ten seconds at each
-    # activation, then systemd's start limit wedges the unit for good
-    # (start-limit-hit) and a later soldr version dir silently loses its
-    # symlink -- the exact failure this unit exists to prevent. Retry forever,
-    # as hermes-gateway does for the same reason: the loop is self-limiting
-    # (the script writes nothing once every dir is linked) even though the
-    # start limit is not.
-    startLimitIntervalSec = 0;
-    serviceConfig.Type = "oneshot";
-    script = ''
-      set -eu
-      libs=
-      for candidate in "$HOME"/.venv/lib/python*/site-packages/soldr.libs; do
-        [ -d "$candidate" ] && libs=$candidate
-      done
-      [ -n "$libs" ] || exit 0
-      for root in "$HOME/.soldr-dev" "$HOME/.soldr"; do
-        [ -d "$root" ] || continue
-        for dir in "$root"/v*/; do
-          [ -e "$dir/soldr.libs" ] || ln -sfn "$libs" "$dir/soldr.libs"
-        done
-      done
-    '';
-  };
-  systemd.user.paths.soldr-shim-libs = {
-    wantedBy = [ "default.target" ];
-    pathConfig.PathChanged = [ "%h/.soldr-dev" "%h/.soldr" ];
-  };
+  # Retired (#91): soldr-shim-libs.{service,path} previously symlinked
+  # site-packages/soldr.libs into ~/.soldr*/v*/ for soldr 0.9.23's vendored
+  # liblzma. Current soldr (>= 0.9.65) links only glibc/libgcc with no
+  # soldr.libs dir, while PathChanged=%h/.soldr + startLimitIntervalSec=0 fired
+  # on every SQLite WAL/marker write (213k+ runs in 4 days), flooding the user
+  # session D-Bus with ~100 systemd signals/sec and wedging xdg-desktop-portal.
 
   systemd.user.services.kitty-resurrect = {
     description = "Save kitty's windows and restore them after a crash";
