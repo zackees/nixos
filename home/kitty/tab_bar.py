@@ -254,3 +254,124 @@ try:
     _install_os_titles()
 except Exception:
     pass
+
+
+# ── Guard against runaway split/launch repeats ──
+# Two kitty behaviours combine on Wayland to turn a single F5/F6 press into
+# dozens of 1-line splits:
+#   1. `launch --cwd=current` (and `new_*_with_cwd`) calls CwdRequest, which
+#      runs up to three uncached full `/proc` scans on kitty's main thread
+#      whenever the active pane is running a program (`at_prompt == False`).
+#      With ~2400 processes that stalls the UI loop for ~300 ms — longer than
+#      KDE's 250 ms Wayland key-repeat delay — so client-side repeat fires
+#      before kitty drains the `wl_keyboard` release event.
+#   2. `Mappings.dispatch_possible_special_key` fires `map` actions on both
+#      `GLFW_PRESS` and `GLFW_REPEAT`, so every repeat spawns another split,
+#      extending the stall in a self-sustaining loop.
+# Fix both: keep CwdRequest on kitty-worker's cache, and consume `GLFW_REPEAT`
+# for one-shot pane/tab/window lifecycle actions while leaving repeatable
+# shortcuts (resize, scroll, font size, focus moves) untouched.
+NO_REPEAT_ACTIONS = frozenset((
+    'launch',
+    'new_window', 'new_window_with_cwd',
+    'new_os_window', 'new_os_window_with_cwd',
+    'new_tab', 'new_tab_with_cwd',
+    'close_window', 'close_window_with_confirmation',
+    'close_other_windows_in_tab', 'close_tab', 'close_os_window',
+    'detach_window', 'detach_tab',
+    'toggle_layout', 'goto_layout',
+))
+
+
+def _action_names(definition):
+    """Yield the kitty action verb(s) named by a keymap definition."""
+    parts = (definition or '').split(None, 1)
+    if not parts:
+        return
+    verb = parts[0]
+    if verb == 'combine' and len(parts) > 1:
+        rest = parts[1].split(None, 1)
+        if len(rest) == 2:
+            sep, body = rest
+            for chunk in body.split(sep):
+                yield from _action_names(chunk.strip())
+        return
+    yield verb
+
+
+def _is_no_repeat_action(definition):
+    return any(name in NO_REPEAT_ACTIONS for name in _action_names(definition))
+
+
+def _install_no_repeat_shortcuts():
+    from kitty.fast_data_types import GLFW_REPEAT
+    from kitty.keys import Mappings, get_shortcut
+
+    original = getattr(Mappings.dispatch_possible_special_key, '__wrapped__',
+                       Mappings.dispatch_possible_special_key)
+
+    def dispatch(self, ev):
+        if ev.action == GLFW_REPEAT:
+            try:
+                is_root = not self.keyboard_mode_stack
+                mode = self.keyboard_modes[''] if is_root else self.keyboard_mode_stack[-1]
+                key_action = get_shortcut(mode.keymap, ev)
+                if key_action is None and self.global_shortcuts_map:
+                    key_action = get_shortcut(self.global_shortcuts_map, ev)
+                if key_action is not None:
+                    final_actions = self.matching_key_actions(key_action)
+                    if (final_actions and not final_actions[0].is_sequence
+                            and _is_no_repeat_action(final_actions[0].definition)):
+                        return True
+            except Exception:
+                pass
+        return original(self, ev)
+
+    dispatch.__wrapped__ = original
+    Mappings.dispatch_possible_special_key = dispatch
+
+
+def _install_offline_cwd():
+    import kitty.boss as _boss_mod
+    from kitty.window import CwdRequest
+
+    orig_fget = getattr(CwdRequest.cwd_of_child.fget, '__wrapped__',
+                        CwdRequest.cwd_of_child.fget)
+
+    def cwd_of_child(self):
+        boss = _boss_mod.get_boss()
+        worker = getattr(boss, 'kitty_worker', None) if boss is not None else None
+        if worker is not None and worker.procs:
+            with worker.offline():
+                ans = orig_fget(self)
+                if ans:
+                    return ans
+                w = self.window
+                if w is not None:
+                    return self.usable_reported_cwd(w) or getattr(w.child, 'cwd', '') or ''
+                return ''
+        return orig_fget(self)
+
+    cwd_of_child.__wrapped__ = orig_fget
+    CwdRequest.cwd_of_child = property(cwd_of_child)
+
+    orig_modify = getattr(CwdRequest.modify_argv_for_launch_with_cwd, '__wrapped__',
+                          CwdRequest.modify_argv_for_launch_with_cwd)
+
+    def modify_argv_for_launch_with_cwd(self, argv, env=None, hold_after_ssh=False):
+        boss = _boss_mod.get_boss()
+        worker = getattr(boss, 'kitty_worker', None) if boss is not None else None
+        if worker is not None and worker.procs:
+            with worker.offline():
+                return orig_modify(self, argv, env, hold_after_ssh)
+        return orig_modify(self, argv, env, hold_after_ssh)
+
+    modify_argv_for_launch_with_cwd.__wrapped__ = orig_modify
+    CwdRequest.modify_argv_for_launch_with_cwd = modify_argv_for_launch_with_cwd
+
+
+try:
+    _install_no_repeat_shortcuts()
+    _install_offline_cwd()
+except Exception:
+    pass
