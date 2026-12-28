@@ -30,17 +30,29 @@ CONF enablehardwareaccforvideoreceive true'
 
 # A Zoom already running takes the request itself (single instance), so
 # the guard and zoomus.conf are left alone: Zoom rewrites that file on exit,
-# and the guard must never disturb a live meeting. The env and the unit are
-# still applied. A running Zoom is often one that is exiting, and then this
-# launch becomes the real instance; before 2026-11-16 that branch exec'd the
-# bare binary, and a meeting link started Zoom inside
-# xdg-desktop-portal.service with no EGL/OpenCL config at all. If the
-# hand-off does happen, the unit simply exits with the forwarding process.
+# and the guard must never disturb a live meeting. First verify the existing
+# process is not wedged in a main-thread mutex deadlock or orphaned from a
+# restarted pipewire-pulse.service (which deadlocks rec_webrtc on the next
+# audio open and freezes Zoom silently on launch); if it is, `check-live
+# --recover` terminates the wedged unit cleanly and exits 1 so this launch
+# starts a fresh instance with `"$@"`. The env and the unit are still applied.
+# A running Zoom is often one that is exiting, and then this launch becomes
+# the real instance; before 2026-11-16 that branch exec'd the bare binary, and
+# a meeting link started Zoom inside xdg-desktop-portal.service with no
+# EGL/OpenCL config at all. If the hand-off does happen, the unit simply exits
+# with the forwarding process.
 running=
-if @pgrep@ -u "$(id -u)" -x zoom >/dev/null; then
-  running=1
-  profile=$default
-else
+zpid=$(@pgrep@ -o -u "$(id -u)" -x zoom 2>/dev/null) || zpid=
+if [ -n "$zpid" ]; then
+  rc=0
+  @timeout@ 15 @guard@ check-live --recover "$zpid" >/dev/null || rc=$?
+  if [ "$rc" -ne 1 ]; then
+    # 0 = healthy; anything other than 1 = timeout/error (fail open).
+    running=1
+    profile=$default
+  fi
+fi
+if [ -z "$running" ]; then
   profile=$(@timeout@ 10 @guard@ pre) || profile=
 fi
 case "$profile" in

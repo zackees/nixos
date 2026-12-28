@@ -19,14 +19,19 @@ apart from a camera that is switched off, so that case is manual:
 Never kills Zoom, never edits zoomus.conf while Zoom runs, and fails open:
 the wrapper uses the rank-0 profile if this script errors or times out.
 
-  pre            -> profile lines for the wrapper (ENV k v / CONF k v)
-  watch UNIT     -> observe one Zoom run, record the outcome
+  pre                        -> profile lines for the wrapper (ENV k v / CONF k v)
+  watch UNIT                 -> observe one Zoom run, record the outcome
+  check-live [--recover] PID -> exit 0 if healthy, 1 if deadlocked/PA-orphaned
   status | step-down | reset
 """
 
 import fcntl
+import glob
 import json
 import os
+import re
+import signal
+import stat
 import subprocess
 import sys
 import time
@@ -68,7 +73,12 @@ WINDOW_S = 10 * 60      # two failures at one rank within this demote
 PRUNE_S = 30 * 60
 EARLY_S = 60            # an exit sooner than this is a failure
 GOOD_S = 120            # alive this long with no failure is a good run
-FATAL_SIGNALS = {"SEGV", "ABRT", "BUS", "ILL", "FPE"}
+FATAL_SIGNALS = {"SEGV", "ABRT", "BUS", "ILL", "FPE", "11", "6", "7", "4", "8"}
+USER_QUIT_SIGNALS = {"TERM", "HUP", "INT", "KILL", "15", "1", "2", "9"}
+SYS_POLL = 7
+SYS_FUTEX = 202
+SYS_RESTART_SYSCALL = 219
+PA_RESTART_MARGIN_US = 5_000_000
 
 
 # ── pure logic ──────────────────────────────────────────────────────────
@@ -99,15 +109,113 @@ def classify(props: dict, lived_s: float) -> str | None:
     if int(props.get("NRestarts") or 0) > 0:
         return "restart"
     result = props.get("Result", "success")
-    code = props.get("ExecMainCode", "")      # exited | killed | dumped
+    code = str(props.get("ExecMainCode", ""))      # exited(1) | killed(2) | dumped(3)
     status = str(props.get("ExecMainStatus", "0"))
-    if result == "core-dump" or code == "dumped":
+    is_killed = code in {"killed", "2"}
+    is_dumped = code in {"dumped", "3"}
+    if result == "core-dump" or is_dumped:
         return "crash"
-    if code == "killed" and status in FATAL_SIGNALS:
+    if is_killed and status in FATAL_SIGNALS:
         return "crash"
-    if result == "success" or (code == "killed" and status in {"TERM", "HUP", "INT", "KILL"}):
-        return None                            # the user quit
+    if result == "success" or (is_killed and status in USER_QUIT_SIGNALS):
+        return None                            # the user quit or recovery killed it
     return "early-exit" if lived_s < EARLY_S else None
+
+
+def parse_syscall(text: str) -> tuple[int, list[int]] | None:
+    """Parse /proc/<tid>/syscall -> (syscall_nr, args), or None if running."""
+    parts = text.strip().split()
+    if not parts or parts[0] == "running":
+        return None
+    try:
+        nr = int(parts[0], 0)
+        args = [int(tok, 0) for tok in parts[1:]]
+    except ValueError:
+        return None
+    return nr, args
+
+
+def parse_ctxt_switches(status_text: str) -> int | None:
+    """Sum voluntary + nonvoluntary context switches from /proc/<tid>/status."""
+    total = 0
+    found = 0
+    for line in status_text.splitlines():
+        if line.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")):
+            try:
+                total += int(line.split(":", 1)[1].strip())
+                found += 1
+            except ValueError:
+                return None
+    return total if found else None
+
+
+def parse_proc_start_us(stat_text: str, clk_tck: int) -> int | None:
+    """Extract process start time (field 22 of /proc/<pid>/stat) in monotonic us."""
+    if clk_tck <= 0:
+        return None
+    rparen = stat_text.rfind(")")
+    if rparen < 0:
+        return None
+    rest = stat_text[rparen + 1:].split()
+    # Field 3 is rest[0], so field 22 (starttime) is rest[19].
+    if len(rest) <= 19:
+        return None
+    try:
+        ticks = int(rest[19])
+    except ValueError:
+        return None
+    return ticks * 1_000_000 // clk_tck
+
+
+def is_mutex_futex_wait(parsed: tuple[int, list[int]] | None) -> int | None:
+    """Return mutex address if blocked in unbounded FUTEX_WAIT (__lll_lock_wait)."""
+    if parsed is None:
+        return None
+    nr, args = parsed
+    if nr != SYS_FUTEX or len(args) < 4:
+        return None
+    op = args[1] & 0x7f
+    timeout_ptr = args[3]
+    if op == 0 and timeout_ptr == 0:
+        return args[0]
+    return None
+
+
+def is_disconnected_pulse_poll(parsed: tuple[int, list[int]] | None) -> bool:
+    """True when libpulse's threaded-ml thread only polls its wakeup pipe (nfds=1)."""
+    if parsed is None:
+        return False
+    nr, args = parsed
+    return nr in (SYS_POLL, SYS_RESTART_SYSCALL) and len(args) >= 2 and args[1] == 1
+
+
+def diagnose_live_zoom(
+    main_samples: list[tuple[int | None, int | None]],
+    *,
+    zoom_start_us: int | None = None,
+    pw_pulse_start_us: int | None = None,
+    threaded_ml_syscalls: list[tuple[int, list[int]] | None] = (),
+) -> str | None:
+    """Classify a live Zoom process as deadlocked, PulseAudio-orphaned, or healthy."""
+    if len(main_samples) >= 2:
+        addrs = [addr for addr, _ in main_samples]
+        ctxts = [ctxt for _, ctxt in main_samples]
+        if (
+            addrs[0] is not None
+            and ctxts[0] is not None
+            and all(a == addrs[0] for a in addrs)
+            and all(c == ctxts[0] for c in ctxts)
+        ):
+            return "main-thread-deadlock"
+    if (
+        zoom_start_us is not None
+        and pw_pulse_start_us is not None
+        and pw_pulse_start_us > zoom_start_us + PA_RESTART_MARGIN_US
+        and len(threaded_ml_syscalls) > 0
+        and all(is_disconnected_pulse_poll(s) for s in threaded_ml_syscalls)
+    ):
+        return "pulseaudio-orphaned"
+    return None
 
 
 def record(state: dict, rank: int, why: str | None, now: float,
@@ -176,12 +284,157 @@ def say(msg: str, urgent: bool = False) -> None:
 def unit_props(unit: str) -> dict:
     out = subprocess.run(
         ["systemctl", "--user", "show", unit, "-p",
-         "ActiveState,Result,ExecMainCode,ExecMainStatus,NRestarts,MainPID"],
+         "ActiveState,Result,ExecMainCode,ExecMainStatus,NRestarts,MainPID,ControlGroup"],
         capture_output=True, text=True, timeout=10).stdout
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
 
-def uses_llvmpipe(pid: str) -> bool:
+def read_text(path: str) -> str | None:
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def find_zoom_pid_in_unit(unit: str, props: dict | None = None) -> int | None:
+    """Find the real `/opt/zoom/zoom` PID inside an app-Zoom@*.service cgroup."""
+    p = props if props is not None else unit_props(unit)
+    cg = p.get("ControlGroup", "")
+    if cg:
+        procs = read_text(f"/sys/fs/cgroup{cg}/cgroup.procs") or ""
+        for line in procs.splitlines():
+            line = line.strip()
+            if not line.isdigit():
+                continue
+            comm = (read_text(f"/proc/{line}/comm") or "").strip()
+            if comm == "zoom":
+                return int(line)
+    main_pid = p.get("MainPID", "0")
+    return int(main_pid) if main_pid.isdigit() and int(main_pid) > 0 else None
+
+
+def zoom_unit_for_pid(pid: int) -> str | None:
+    text = read_text(f"/proc/{pid}/cgroup") or ""
+    m = re.search(r"(app-Zoom@[^/\s]+\.service)", text)
+    return m.group(1) if m else None
+
+
+def sample_main_thread(pid: int) -> tuple[int | None, int | None] | None:
+    sc_text = read_text(f"/proc/{pid}/syscall")
+    st_text = read_text(f"/proc/{pid}/status")
+    if sc_text is None or st_text is None:
+        return None
+    return is_mutex_futex_wait(parse_syscall(sc_text)), parse_ctxt_switches(st_text)
+
+
+def read_threaded_ml_syscalls(pid: int) -> list[tuple[int, list[int]] | None]:
+    out = []
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return out
+    for tid in tids:
+        comm = (read_text(f"/proc/{pid}/task/{tid}/comm") or "").strip()
+        if comm == "threaded-ml":
+            sc = read_text(f"/proc/{pid}/task/{tid}/syscall")
+            if sc is not None:
+                out.append(parse_syscall(sc))
+    return out
+
+
+def pipewire_pulse_start_us() -> int | None:
+    try:
+        out = subprocess.run(
+            ["systemctl", "--user", "show", "pipewire-pulse.service", "-p",
+             "ActiveState,ActiveEnterTimestampMonotonic"],
+            capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    if props.get("ActiveState") != "active":
+        return None
+    raw = props.get("ActiveEnterTimestampMonotonic", "")
+    return int(raw) if raw.isdigit() and int(raw) > 0 else None
+
+
+def check_live_pid(
+    pid: int,
+    *,
+    include_pulse_check: bool = True,
+    samples: int = 4,
+    interval_s: float = 0.5,
+) -> str | None:
+    """Return failure reason if live Zoom PID is wedged, or None if healthy."""
+    s0 = sample_main_thread(pid)
+    if s0 is None:
+        return None
+    if s0[0] is not None:
+        taken = [s0]
+        for _ in range(max(1, samples - 1)):
+            time.sleep(interval_s)
+            sn = sample_main_thread(pid)
+            if sn is None:
+                return None
+            taken.append(sn)
+            if sn[0] != s0[0] or sn[1] != s0[1]:
+                break
+        why = diagnose_live_zoom(taken)
+        if why:
+            return why
+    if include_pulse_check:
+        ml = read_threaded_ml_syscalls(pid)
+        if ml and all(is_disconnected_pulse_poll(s) for s in ml):
+            stat_text = read_text(f"/proc/{pid}/stat") or ""
+            zoom_start = parse_proc_start_us(stat_text, os.sysconf("SC_CLK_TCK"))
+            pw_start = pipewire_pulse_start_us()
+            return diagnose_live_zoom(
+                [s0],
+                zoom_start_us=zoom_start,
+                pw_pulse_start_us=pw_start,
+                threaded_ml_syscalls=ml,
+            )
+    return None
+
+
+def recover_zoom(pid: int, unit: str | None = None, reason: str = "") -> None:
+    """Kill a deadlocked/PA-orphaned Zoom unit and clean up stale single-app socket."""
+    unit = unit or zoom_unit_for_pid(pid)
+    if unit:
+        subprocess.run(["systemctl", "--user", "kill", "-s", "SIGKILL", unit],
+                       check=False, timeout=5)
+        subprocess.run(["systemctl", "--user", "stop", unit],
+                       check=False, timeout=10)
+        subprocess.run(["systemctl", "--user", "reset-failed", unit],
+                       check=False, timeout=5)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    deadline = time.time() + 2.0
+    while os.path.exists(f"/proc/{pid}") and time.time() < deadline:
+        time.sleep(0.05)
+    if not os.path.exists(f"/proc/{pid}"):
+        cfg_dir = os.path.join(
+            os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+            "zoom",
+        )
+        for sock in glob.glob(os.path.join(cfg_dir, "qtsingleapp-zoom-*")):
+            try:
+                if stat.S_ISSOCK(os.lstat(sock).st_mode):
+                    os.unlink(sock)
+            except OSError:
+                pass
+    if reason == "pulseaudio-orphaned":
+        say("Zoom audio disconnected after PipeWire restart — restarting cleanly")
+    elif reason == "main-thread-deadlock":
+        say("Zoom froze (main-thread deadlock) — resetting cleanly")
+    else:
+        say(f"Reset unresponsive Zoom ({reason or 'unknown'})")
+
+
+def uses_llvmpipe(pid: int | str) -> bool:
     try:
         for t in os.listdir(f"/proc/{pid}/task"):
             with open(f"/proc/{pid}/task/{t}/comm") as f:
@@ -215,18 +468,30 @@ def cmd_pre() -> None:
 def cmd_watch(unit: str, rank: int) -> None:
     started = time.time()
     why = None
+    recovered_deadlock = False
     for at in (20, 60, GOOD_S):
         time.sleep(max(0, started + at - time.time()))
         props = unit_props(unit)
         if props.get("ActiveState") != "active":
             break
-        if PROFILES[rank]["gpu"] and at >= 60 and uses_llvmpipe(props.get("MainPID", "0")):
+        zpid = find_zoom_pid_in_unit(unit, props)
+        if PROFILES[rank]["gpu"] and at >= 60 and zpid and uses_llvmpipe(zpid):
             why = "llvmpipe"
             break
-    while why is None and unit_props(unit).get("ActiveState") == "active":
+    while why is None:
+        props = unit_props(unit)
+        if props.get("ActiveState") != "active":
+            break
+        zpid = find_zoom_pid_in_unit(unit, props)
+        if zpid and check_live_pid(zpid, include_pulse_check=False) == "main-thread-deadlock":
+            recover_zoom(zpid, unit=unit, reason="main-thread-deadlock")
+            recovered_deadlock = True
+            break
         time.sleep(15)
     lived = time.time() - started
-    if why is None:
+    if recovered_deadlock:
+        why = None
+    elif why is None:
         why = classify(unit_props(unit), lived)
     state, action = record(load(), rank, why, time.time(), lived)
     save(state)
@@ -244,12 +509,32 @@ def cmd_watch(unit: str, rank: int) -> None:
         say(f"{name} works again; it is the default once more")
 
 
+def cmd_check_live(argv: list[str]) -> int:
+    recover = False
+    args = [a for a in argv if a != "--recover"]
+    if len(args) != len(argv):
+        recover = True
+    if len(args) != 1 or not args[0].isdigit():
+        print("usage: zoom-guard check-live [--recover] PID", file=sys.stderr)
+        return 2
+    pid = int(args[0])
+    why = check_live_pid(pid)
+    if why is None:
+        return 0
+    print(why)
+    if recover:
+        recover_zoom(pid, reason=why)
+    return 1
+
+
 def main(argv: list[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else "status"
     if cmd == "pre":
         cmd_pre()
     elif cmd == "watch":
         cmd_watch(argv[2], int(argv[3]))
+    elif cmd == "check-live":
+        return cmd_check_live(argv[2:])
     elif cmd == "step-down":
         state, action = step_down(load(), time.time())
         save(state)

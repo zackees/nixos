@@ -140,6 +140,120 @@ def test_launcher_default_matches_rank0_profile():
     assert default_lines == expected, (default_lines, expected)
 
 
+def test_classify_numeric_systemd_codes():
+    # systemctl --user show reports numeric ExecMainCode (2=killed, 3=dumped)
+    # and numeric signal numbers (9=SIGKILL, 15=SIGTERM, 11=SIGSEGV, 6=SIGABRT).
+    assert g.classify({"Result": "signal", "ExecMainCode": "2", "ExecMainStatus": "9"}, 5) is None
+    assert g.classify({"Result": "signal", "ExecMainCode": "2", "ExecMainStatus": "15"}, 5) is None
+    assert g.classify({"Result": "signal", "ExecMainCode": "2", "ExecMainStatus": "11"}, 3 * H) == "crash"
+    assert g.classify({"Result": "core-dump", "ExecMainCode": "3", "ExecMainStatus": "6"}, 3 * H) == "crash"
+
+
+def test_parse_syscall_and_mutex_futex_wait():
+    # Captured live from deadlocked Zoom PID 6407 main thread (__lll_lock_wait).
+    deadlocked = "202 0x79bc86c0c2a8 0x80 0x2 0x0 0x0 0x0 0x7fff68eb5e78 0x79bccc29aa2f\n"
+    assert g.is_mutex_futex_wait(g.parse_syscall(deadlocked)) == 0x79bc86c0c2a8
+
+    # Captured live from healthy Zoom PID 1051412 main thread (ppoll event loop).
+    healthy = "271 0x7aca33d63000 0x3 0x7ffed8c711c0 0x0 0x8 0x0 0x7ffed8c71148 0x7aca3d89aa2f\n"
+    assert g.is_mutex_futex_wait(g.parse_syscall(healthy)) is None
+
+    # Normal condvar wait (FUTEX_WAIT_BITSET_PRIVATE 0x89) is NOT a mutex deadlock.
+    condvar = "202 0x7aca1e043d28 0x89 0x0 0x0 0x0 0x0 0x0 0x0\n"
+    assert g.is_mutex_futex_wait(g.parse_syscall(condvar)) is None
+
+    # Timed futex wait (arg3 != 0) is NOT an unbounded mutex deadlock.
+    timed = "202 0x79bc86c0c2a8 0x80 0x2 0x7fff1234 0x0 0x0 0x0 0x0\n"
+    assert g.is_mutex_futex_wait(g.parse_syscall(timed)) is None
+
+    assert g.is_mutex_futex_wait(g.parse_syscall("running\n")) is None
+
+
+def test_diagnose_main_thread_deadlock():
+    # Stuck on the same mutex address with zero context switch progress -> deadlocked.
+    samples = [
+        (0x79bc86c0c2a8, 183601),
+        (0x79bc86c0c2a8, 183601),
+        (0x79bc86c0c2a8, 183601),
+    ]
+    assert g.diagnose_live_zoom(samples) == "main-thread-deadlock"
+
+    # Context switches advancing -> still making progress, not deadlocked.
+    progressing = [
+        (0x79bc86c0c2a8, 183601),
+        (0x79bc86c0c2a8, 183605),
+        (0x79bc86c0c2a8, 183610),
+    ]
+    assert g.diagnose_live_zoom(progressing) is None
+
+    # Different mutex addresses -> not wedged on a single lock.
+    different_locks = [
+        (0x79bc86c0c2a8, 183601),
+        (0x79bc86c0c999, 183601),
+    ]
+    assert g.diagnose_live_zoom(different_locks) is None
+
+    # Single sample alone must never declare deadlock.
+    assert g.diagnose_live_zoom([(0x79bc86c0c2a8, 183601)]) is None
+
+
+def test_diagnose_pulseaudio_orphaned():
+    # Captured live from PID 6407 after pipewire-pulse.service restarted:
+    # Zoom started at 710s, pipewire-pulse restarted at 2288s, both threaded-ml
+    # threads dropped to nfds=1 (only wakeup pipe, PulseAudio fd gone).
+    dead_ml = [
+        g.parse_syscall("219 0x79bc9600b260 0x1 0xffffffffffffffff"),
+        g.parse_syscall("219 0x79bc86c0b260 0x1 0xffffffffffffffff"),
+    ]
+    assert g.diagnose_live_zoom(
+        [(None, 100)],
+        zoom_start_us=710_000_000,
+        pw_pulse_start_us=2_287_988_553,
+        threaded_ml_syscalls=dead_ml,
+    ) == "pulseaudio-orphaned"
+
+    # Captured live from healthy PID 1051412 (Zoom started after pipewire-pulse,
+    # both threaded-ml threads polling nfds=2).
+    healthy_ml = [
+        g.parse_syscall("7 0x7aca16e0b260 0x2 0xffffffffffffffff"),
+        g.parse_syscall("7 0x7aca0700b260 0x2 0xffffffffffffffff"),
+    ]
+    assert g.diagnose_live_zoom(
+        [(None, 100)],
+        zoom_start_us=3_453_440_000,
+        pw_pulse_start_us=2_287_988_553,
+        threaded_ml_syscalls=healthy_ml,
+    ) is None
+
+    # Zoom older than pipewire-pulse, but threaded-ml has nfds=2 -> healthy.
+    assert g.diagnose_live_zoom(
+        [(None, 100)],
+        zoom_start_us=710_000_000,
+        pw_pulse_start_us=2_287_988_553,
+        threaded_ml_syscalls=healthy_ml,
+    ) is None
+
+    # threaded-ml has nfds=1, but pipewire-pulse did NOT restart after Zoom -> wait.
+    assert g.diagnose_live_zoom(
+        [(None, 100)],
+        zoom_start_us=3_453_440_000,
+        pw_pulse_start_us=2_287_988_553,
+        threaded_ml_syscalls=dead_ml,
+    ) is None
+
+
+def test_parse_proc_start_us_handles_parens_in_comm():
+    stat = "1051412 (zoom (main)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 345344 0"
+    assert g.parse_proc_start_us(stat, 100) == 3_453_440_000
+
+
+def test_launcher_checks_live_zoom_before_forwarding():
+    launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zoom-launch.sh")
+    with open(launcher) as f:
+        text = f.read()
+    assert "check-live --recover" in text, "zoom-launch.sh must recover deadlocked/orphaned Zoom"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
