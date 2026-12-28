@@ -18,7 +18,7 @@ class JsonError(ValueError):
 class JsonObject:
     """A JSON object whose fields are only reachable through typed getters."""
 
-    fields: dict[str, object]
+    fields: dict[str, object]  # pyright: ignore[reportDictRecord] -- the one JSON boundary
 
     def _get(self, key: str) -> object:
         return self.fields.get(key)
@@ -103,7 +103,7 @@ def as_object(value: object, what: str = "document") -> JsonObject:
     return JsonObject({str(key): item for key, item in fields.items()})
 
 
-def parse(document: str | bytes) -> JsonObject:
+def parse(document: str | bytes) -> JsonObject:  # pyrighter: edge
     """Decode a JSON document whose top level must be an object."""
-    decoded: object = json.loads(document)  # pyright: ignore[reportAny] -- the one boundary
+    decoded: object = json.loads(document)
     return as_object(decoded)

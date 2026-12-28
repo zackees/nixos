@@ -164,16 +164,16 @@ class AgendaTests(unittest.TestCase):
             " Dial +16699006833,,123456789# or +1 669 900 6833"
             " Meeting ID: 123 456 7890"
         )
-        emails, phones = contacts(event)
-        self.assertEqual(emails, ["jane.doe@example.com"])
-        self.assertEqual(phones, ["(415) 555-0134", "+1 669 900 6833"])
+        found = contacts(event)
+        self.assertEqual(found.emails, ["jane.doe@example.com"])
+        self.assertEqual(found.phones, ["(415) 555-0134", "+1 669 900 6833"])
 
     def test_email_stops_before_a_run_on_label(self) -> None:
         [event] = ics(
             "DTSTART;VALUE=DATE:20261022\nSUMMARY:Intro\n"
             "DESCRIPTION:Email: sam@site.com.auWebsite: none"
         )
-        self.assertEqual(contacts(event)[0], ["sam@site.com.au"])
+        self.assertEqual(contacts(event).emails, ["sam@site.com.au"])
 
     def test_details_are_plain_text(self) -> None:
         self.assertEqual(

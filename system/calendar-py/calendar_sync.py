@@ -14,8 +14,9 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from enum import Enum
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypedDict
 from urllib.parse import quote, unquote, urlparse
 
 import dbus
@@ -34,17 +35,70 @@ WINDOW = timedelta(days=90)
 LOG = logging.getLogger("calendar-sync")
 
 
+class ResponseStatus(Enum):
+    """An attendee's RSVP state from the Google Calendar API."""
+
+    ACCEPTED = "accepted"
+    DECLINED = "declined"
+    TENTATIVE = "tentative"
+    NEEDS_ACTION = "needsAction"
+    UNKNOWN = ""
+
+    @classmethod
+    def parse(cls, value: str) -> "ResponseStatus":
+        """Parse a Google API responseStatus string."""
+        try:
+            return cls(value)
+        except ValueError:
+            return cls.UNKNOWN
+
+
+class EventStatus(Enum):
+    """An event's lifecycle status from the Google Calendar API."""
+
+    CONFIRMED = "confirmed"
+    TENTATIVE = "tentative"
+    CANCELLED = "cancelled"
+    UNKNOWN = ""
+
+    @classmethod
+    def parse(cls, value: str) -> "EventStatus":
+        """Parse a Google API event status string."""
+        try:
+            return cls(value)
+        except ValueError:
+            return cls.UNKNOWN
+
+
+class SeenStateWire(TypedDict):
+    """JSON representation of `SeenState`."""
+
+    ids: list[str]
+    window_end: str
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationMessage:
+    """Summary and escaped markup body for a desktop popup."""
+
+    summary: str
+    body: str
+
+
 @dataclass(frozen=True, slots=True)
 class Attendee:
     """One attendee entry; only our own response matters."""
 
     is_self: bool
-    response_status: str
+    response_status: ResponseStatus
 
     @classmethod
     def parse(cls, raw: JsonObject) -> "Attendee":
         """Read an attendee from the Google API."""
-        return cls(is_self=raw.flag("self"), response_status=raw.text("responseStatus"))
+        return cls(
+            is_self=raw.flag("self"),
+            response_status=ResponseStatus.parse(raw.text("responseStatus")),
+        )
 
 
 def parse_time(raw: JsonObject) -> date | datetime:
@@ -61,7 +115,7 @@ class GoogleEvent:
     """A Google Calendar event, parsed eagerly from the API's JSON."""
 
     id: str
-    status: str
+    status: EventStatus
     summary: str
     description: str
     location: str
@@ -80,7 +134,7 @@ class GoogleEvent:
         """Read an event from the Google API."""
         return cls(
             id=raw.required_text("id"),
-            status=raw.text("status"),
+            status=EventStatus.parse(raw.text("status")),
             summary=raw.text("summary", "Calendar event"),
             description=raw.text("description"),
             location=raw.text("location"),
@@ -98,14 +152,16 @@ class GoogleEvent:
     @property
     def included(self) -> bool:
         """Drop cancelled events and those we declined."""
-        return self.status != "cancelled" and not any(
-            a.is_self and a.response_status == "declined" for a in self.attendees
+        return self.status is not EventStatus.CANCELLED and not any(
+            a.is_self and a.response_status is ResponseStatus.DECLINED for a in self.attendees
         )
 
     @property
     def invitation(self) -> bool:
         """Report whether we have not answered this invitation yet."""
-        return any(a.is_self and a.response_status == "needsAction" for a in self.attendees)
+        return any(
+            a.is_self and a.response_status is ResponseStatus.NEEDS_ACTION for a in self.attendees
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +213,10 @@ class SeenState:
 
     def to_json(self) -> bytes:
         """Serialize for the next run."""
-        document = {"ids": sorted(self.ids), "window_end": self.window_end.isoformat()}
+        document: SeenStateWire = {
+            "ids": sorted(self.ids),
+            "window_end": self.window_end.isoformat(),
+        }
         return json.dumps(document).encode()
 
 
@@ -325,7 +384,7 @@ def schedule_close(owner: str, notification_id: int) -> None:
     _ = subprocess.run(close_command(owner, notification_id, deadline), check=True, timeout=10)  # noqa: S603 -- fixed argv
 
 
-def notification_text(event: GoogleEvent) -> tuple[str, str]:
+def notification_text(event: GoogleEvent) -> NotificationMessage:
     """Return the summary line and the escaped markup body."""
     start = event.start
     when = (
@@ -337,12 +396,13 @@ def notification_text(event: GoogleEvent) -> tuple[str, str]:
     if event.html_link:
         body += '\n<a href="' + html.escape(event.html_link, quote=True) + '">Open event</a>'
     summary = "New calendar invitation" if event.invitation else "New calendar event"
-    return summary, body
+    return NotificationMessage(summary=summary, body=body)
 
 
 def notify(event: GoogleEvent, notifier: Notifier) -> None:
     """Announce a new event; never leave a popup without its expiry."""
-    notification_id = notifier.notify(*notification_text(event))
+    message = notification_text(event)
+    notification_id = notifier.notify(message.summary, message.body)
     try:
         schedule_close(notifier.owner, notification_id)
     except Exception:
