@@ -69,7 +69,7 @@ in
       touch "$stamp"
       notify-send -a voxtype -i audio-input-microphone \
         "Repairing microphone…" \
-        "Dictation heard digital silence: the Wave:3 has hung. Power-cycling it."
+        "The Elgato Wave:3 has hung. Power-cycling its USB port."
 
       if ! systemctl start wave3-power-cycle.service; then
         notify-send -a voxtype -u critical -i dialog-error \
@@ -80,15 +80,15 @@ in
 
       # Wait for PipeWire to see the card again (normally 2-4 s).
       for _ in $(seq 30); do
-        pactl list cards short | grep -q ${card} && break
+        timeout 5 pactl list cards short 2>/dev/null | grep -q ${card} && break
         sleep 1
       done
       sleep 2
-      pactl set-card-profile ${card} ${profile} || true
+      timeout 5 pactl set-card-profile ${card} ${profile} || true
       sleep 2
-      src="$(pactl list sources short | grep -F ${card} -m1 | cut -f2)"
-      src="''${src:-$(pactl list sources short | grep Elgato_Wave_3 | grep -v monitor | head -1 | cut -f2)}"
-      [ -n "$src" ] && pactl set-default-source "$src"
+      src="$(timeout 5 pactl list sources short 2>/dev/null | grep -F ${card} -m1 | cut -f2)"
+      src="''${src:-$(timeout 5 pactl list sources short 2>/dev/null | grep Elgato_Wave_3 | grep -v monitor | head -1 | cut -f2)}"
+      [ -n "$src" ] && timeout 5 pactl set-default-source "$src"
 
       # Prove it: the default source must not record flat zero.
       wav="$XDG_RUNTIME_DIR/wave3-heal.wav"
@@ -109,14 +109,40 @@ in
     '';
   };
 
-  # Watches voxtype's log and starts the repair on a dead-silent recording.
+  # Watches voxtype's log and starts the repair on a dead-silent recording, and
+  # checks at startup whether the Wave:3 already hung in USB firmware at boot
+  # (usb_set_interface failed -110) or was left on the "off" profile by PipeWire.
   systemd.user.services.wave3-watch = {
-    description = "Start wave3-heal when voxtype records digital silence";
-    after = [ "voxtype.service" ];
+    description = "Start wave3-heal when Wave:3 hangs at startup or records silence";
+    # Include graphical-session.target in after: without it, wantedBy implies
+    # Before=graphical-session.target, which cycles through voxtype.service ->
+    # voxtype-popup.service -> graphical-session.target and makes systemd drop
+    # this unit at every login.
+    after = [ "graphical-session.target" "voxtype.service" ];
     wantedBy = [ "graphical-session.target" ];
     partOf = [ "graphical-session.target" ];
-    path = [ pkgs.systemd pkgs.gnugrep ];
+    path = [ pkgs.systemd pkgs.gnugrep pkgs.coreutils pkgs.gawk pkgs.pulseaudio ];
     script = ''
+      for d in /sys/bus/usb/devices/*; do
+        if [ "$(cat "$d/idVendor" 2>/dev/null)" = ${vendor} ] &&
+           [ "$(cat "$d/idProduct" 2>/dev/null)" = ${product} ]; then
+          bus="''${d##*/}"
+          hung=0
+          if journalctl -k -b --no-pager -g "usb $bus:" 2>/dev/null |
+             awk '/New USB device found/{bad=0} /usb_set_interface failed \(-110\)|failed to get current value.*-110/{bad=1} END{exit !bad}'; then
+            hung=1
+          elif timeout 5 pactl list cards 2>/dev/null |
+             awk -v c="${card}" 'index($0, "Name: " c) > 0{in_card=1; next} in_card && /Active Profile:/{if ($NF == "off") off=1; in_card=0} END{exit !off}'; then
+            hung=1
+          fi
+          if [ "$hung" = 1 ]; then
+            echo "Wave:3 ($bus) hung at startup; starting wave3-heal.service" >&2
+            systemctl --user start --no-block wave3-heal.service
+          fi
+          break
+        fi
+      done
+
       journalctl --user -u voxtype.service -f -n 0 -o cat |
         grep --line-buffered -F 'avg rms 0.0000' |
         while read -r _; do

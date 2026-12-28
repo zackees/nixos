@@ -3879,6 +3879,19 @@ in
   # Open ports in the firewall.
   # networking.firewall.allowedTCPPorts = [ ... ];
   # networking.firewall.allowedUDPPorts = [ ... ];
+  # Allow local LAN devices (ESP32 FastLED Link OTA) to fetch firmware directly
+  # from fbuild-daemon's ephemeral HTTP server on TCP 8131 instead of timing out
+  # and falling back to the cloud relay.
+  networking.firewall.extraCommands = ''
+    iptables -A nixos-fw -p tcp -s 192.168.0.0/16 --dport 8131 -j nixos-fw-accept
+    iptables -A nixos-fw -p tcp -s 10.0.0.0/8 --dport 8131 -j nixos-fw-accept
+    iptables -A nixos-fw -p tcp -s 172.16.0.0/12 --dport 8131 -j nixos-fw-accept
+  '';
+  networking.firewall.extraStopCommands = ''
+    iptables -D nixos-fw -p tcp -s 192.168.0.0/16 --dport 8131 -j nixos-fw-accept 2>/dev/null || true
+    iptables -D nixos-fw -p tcp -s 10.0.0.0/8 --dport 8131 -j nixos-fw-accept 2>/dev/null || true
+    iptables -D nixos-fw -p tcp -s 172.16.0.0/12 --dport 8131 -j nixos-fw-accept 2>/dev/null || true
+  '';
   # Or disable the firewall altogether.
   # networking.firewall.enable = false;
 
