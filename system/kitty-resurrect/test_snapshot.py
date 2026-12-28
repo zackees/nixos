@@ -78,5 +78,115 @@ class ContinueAgentTest(unittest.TestCase):
         self.assertIn("FOO=1 clud --antigravity --resurrect-token tok-pane-9", out[0])
 
 
+class _FakeWindow:
+    def __init__(self, tag=None):
+        self.user_vars = {"kitty_resurrect": tag} if tag else {}
+
+
+class _FakeTab:
+    def __init__(self, windows):
+        self.windows = windows
+
+
+class _FakeManager:
+    def __init__(self, tabs):
+        self.tabs = tabs
+
+
+class _FakeBoss:
+    def __init__(self, os_window_map):
+        self.os_window_map = os_window_map
+
+
+class UnpinTtlTest(unittest.TestCase):
+    """Issue #99: self-healing TTL expiry for stuck kitty-resurrect:* titles."""
+
+    def test_expired_tag_self_heals_without_unpin_file(self):
+        now = 1_800_000_000.0
+        old_ts = int(now - 300)
+        tag = f"kitty-resurrect:{old_ts}:1"
+        win = _FakeWindow(tag)
+        boss = _FakeBoss({1: _FakeManager([_FakeTab([win])])})
+        titles = {1: tag}
+        first_seen = {}
+
+        ks.unpin_windows(
+            boss,
+            placed=set(),
+            get_os_window_title=lambda oid: titles.get(oid, ""),
+            set_os_window_title=lambda oid, t: titles.__setitem__(oid, t),
+            now=now,
+            mono_now=100.0,
+            first_seen=first_seen,
+        )
+        self.assertNotIn("kitty_resurrect", win.user_vars)
+        self.assertEqual(titles[1], "")
+
+    def test_inflight_tag_within_ttl_stays_pinned_until_placed(self):
+        now = 1_800_000_000.0
+        recent_ts = int(now - 30)
+        tag = f"kitty-resurrect:{recent_ts}:2"
+        win = _FakeWindow(tag)
+        boss = _FakeBoss({2: _FakeManager([_FakeTab([win])])})
+        titles = {2: ""}
+        first_seen = {}
+
+        ks.unpin_windows(
+            boss,
+            placed=set(),
+            get_os_window_title=lambda oid: titles.get(oid, ""),
+            set_os_window_title=lambda oid, t: titles.__setitem__(oid, t),
+            now=now,
+            mono_now=100.0,
+            first_seen=first_seen,
+        )
+        self.assertEqual(win.user_vars.get("kitty_resurrect"), tag)
+        self.assertEqual(titles[2], tag)
+
+        # Once Placed() lists the tag, it unpins immediately even within TTL.
+        ks.unpin_windows(
+            boss,
+            placed={tag},
+            get_os_window_title=lambda oid: titles.get(oid, ""),
+            set_os_window_title=lambda oid, t: titles.__setitem__(oid, t),
+            now=now + 1.0,
+            mono_now=101.0,
+            first_seen=first_seen,
+        )
+        self.assertNotIn("kitty_resurrect", win.user_vars)
+        self.assertEqual(titles[2], "")
+
+    def test_unparseable_tag_expires_via_monotonic_first_seen(self):
+        tag = "kitty-resurrect:legacy-no-ts"
+        win = _FakeWindow(tag)
+        boss = _FakeBoss({3: _FakeManager([_FakeTab([win])])})
+        titles = {3: ""}
+        first_seen = {}
+
+        ks.unpin_windows(
+            boss,
+            placed=set(),
+            get_os_window_title=lambda oid: titles.get(oid, ""),
+            set_os_window_title=lambda oid, t: titles.__setitem__(oid, t),
+            now=1_800_000_000.0,
+            mono_now=50.0,
+            first_seen=first_seen,
+        )
+        self.assertEqual(win.user_vars.get("kitty_resurrect"), tag)
+        self.assertEqual(titles[3], tag)
+
+        ks.unpin_windows(
+            boss,
+            placed=set(),
+            get_os_window_title=lambda oid: titles.get(oid, ""),
+            set_os_window_title=lambda oid, t: titles.__setitem__(oid, t),
+            now=1_800_000_130.0,
+            mono_now=50.0 + ks.UNPIN_TTL + 1.0,
+            first_seen=first_seen,
+        )
+        self.assertNotIn("kitty_resurrect", win.user_vars)
+        self.assertEqual(titles[3], "")
+
+
 if __name__ == "__main__":
     unittest.main()

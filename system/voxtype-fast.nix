@@ -80,6 +80,7 @@ let
     dontUnpack = true;
     buildPhase = ''
       $CC -O2 -Wall -Wextra -Werror \
+        -DVOXTYPE_DEFAULT_SELECT_PANE_PY="\"$out/libexec/voxtype-focus/select_pane.py\"" \
         ${./voxtype-focus/voxtype_kitty_pane.c} \
         -o voxtype-kitty-pane
     '';
@@ -106,7 +107,7 @@ let
       def serve():
           replies = [
               b'\x1bP@kitty-cmd{"ok": true, "data": "42"}\x1b\\',
-              b'\x1bP@kitty-cmd{"ok": true}\x1b\\',
+              b'\x1bP@kitty-cmd{"ok": true, "data": ""}\x1b\\',
               b'\x1bP@kitty-cmd{"ok": false, "error": "no matching window"}\x1b\\',
           ]
           for rep in replies:
@@ -136,7 +137,7 @@ let
       )
       rc2 = subprocess.run(
           ["./voxtype-kitty-pane", "recall"],
-          env={**base_env, "VOXTYPE_SUBTARGET": "42"},
+          env={**base_env, "VOXTYPE_SUBTARGET": "42", "VOXTYPE_TARGET_TITLE": 'dev: "nixos"'},
           capture_output=True, text=True,
       )
       rc3 = subprocess.run(
@@ -151,12 +152,15 @@ let
       assert rc3.returncode == 1
       assert frames[0]["cmd"] == "kitten"
       assert frames[0]["payload"]["args"] == ["0.25", "0.75", 'dev: "nixos"']
-      assert frames[1]["cmd"] == "focus-window" and frames[1]["payload"]["match"] == "id:42"
+      assert frames[1]["cmd"] == "kitten"
+      assert frames[1]["payload"]["kitten"] == "/test/select_pane.py"
+      assert frames[1]["payload"]["args"] == ["recall", "42", 'dev: "nixos"']
       print("voxtype-kitty-pane tests passed")
       PY
     '';
     installPhase = ''
       install -Dm755 voxtype-kitty-pane $out/bin/voxtype-kitty-pane
+      install -Dm644 ${./voxtype-focus/select_pane.py} $out/libexec/voxtype-focus/select_pane.py
     '';
   };
 

@@ -21,8 +21,55 @@ import time
 
 INTERVAL = 5.0
 FOCUS_INTERVAL = 0.5
+# Comfortably above CLAIM_TIMEOUT_MS (60 s) so normal restores never unpin
+# prematurely, while failed/unloaded restores self-heal automatically (#99).
+UNPIN_TTL = 120.0
 UNSERIALIZE = "kitty-unserialize-data="
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def tag_timestamp(tag):
+    """Extract the Unix timestamp from `kitty-resurrect:<ts>:<idx>`, or None."""
+    parts = str(tag).split(":")
+    if len(parts) < 2 or parts[0] != "kitty-resurrect":
+        return None
+    try:
+        ts = float(parts[1])
+    except ValueError:
+        return None
+    return ts if ts > 0 else None
+
+
+def tag_expired(tag, now, mono_now, first_seen, ttl=UNPIN_TTL):
+    """True once `tag` exceeds `ttl` via its embedded timestamp or first-seen time."""
+    seen_at = first_seen.setdefault(tag, mono_now)
+    ts = tag_timestamp(tag)
+    if ts is not None and (now - ts) >= ttl:
+        return True
+    return (mono_now - seen_at) >= ttl
+
+
+def unpin_windows(boss, placed, get_os_window_title, set_os_window_title,
+                  now, mono_now, first_seen, ttl=UNPIN_TTL):
+    """Pin active restore tags and clear tags that are placed or past TTL."""
+    active_tags = set()
+    for os_id, manager in list(boss.os_window_map.items()):
+        for tab in manager.tabs:
+            for w in tab.windows:
+                tag = w.user_vars.get("kitty_resurrect")
+                if not tag:
+                    continue
+                if tag in placed or tag_expired(tag, now, mono_now, first_seen, ttl=ttl):
+                    del w.user_vars["kitty_resurrect"]
+                    first_seen.pop(tag, None)
+                    set_os_window_title(os_id, "")
+                else:
+                    active_tags.add(tag)
+                    if get_os_window_title(os_id) != tag:
+                        set_os_window_title(os_id, tag)
+    for stale in list(first_seen):
+        if stale not in active_tags:
+            del first_seen[stale]
 
 
 def continue_agent(command, resurrect_token=None):
@@ -168,6 +215,7 @@ def install():
     # pane sitting in clud comes back in clud (see continue_agents).
     opts = parse_save_as_options_spec_args(["--use-foreground-process", "--save-only"])[0]
     last = {"windows": None, "focus": None}
+    first_seen = {}
 
     def snapshot(_timer_id):
         try:
@@ -214,26 +262,24 @@ def install():
         # (--var=kitty_resurrect=TAG). Shown as the OS window's title, it is
         # what lets KWin tell otherwise identical windows apart and give each
         # its own place. Once placed, the service lists the tag in the unpin
-        # file and the title goes back to following the shell. Not a session
-        # `os_window_title`: kitty pins that one for the window's lifetime.
+        # file and the title goes back to following the shell. If the service
+        # timed out, crashed, or was unloaded, UNPIN_TTL self-heals the title.
         worker = getattr(boss, "kitty_worker", None)
-        if worker is None or not runtime:
-            return
-        unpin_path = str(Path(runtime) / "kitty-resurrect-unpin")
-        worker.read(unpin_path)  # the answer is used on the next tick
-        placed = set((worker.files.get(unpin_path) or "").split())
+        placed = set()
+        if worker is not None and runtime:
+            unpin_path = str(Path(runtime) / "kitty-resurrect-unpin")
+            worker.read(unpin_path)  # the answer is used on the next tick
+            placed = set((worker.files.get(unpin_path) or "").split())
         try:
-            for os_id, manager in list(boss.os_window_map.items()):
-                for tab in manager.tabs:
-                    for w in tab.windows:
-                        tag = w.user_vars.get("kitty_resurrect")
-                        if not tag:
-                            continue
-                        if tag in placed:
-                            del w.user_vars["kitty_resurrect"]
-                            set_os_window_title(os_id, "")
-                        elif get_os_window_title(os_id) != tag:
-                            set_os_window_title(os_id, tag)
+            unpin_windows(
+                boss,
+                placed=placed,
+                get_os_window_title=get_os_window_title,
+                set_os_window_title=set_os_window_title,
+                now=time.time(),
+                mono_now=time.monotonic(),
+                first_seen=first_seen,
+            )
         except Exception:
             pass
 

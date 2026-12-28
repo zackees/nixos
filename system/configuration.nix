@@ -212,9 +212,14 @@ let
   # Keep ancestry lookup outside the compositor; the tiny script only applies
   # an unambiguous result. Read-only kitty metadata handles its shared PID.
   launchOriginPython = pkgs.python3.withPackages (p: [ p.dbus-python p.pygobject3 ]);
-  launchOrigin = pkgs.runCommand "launch-origin" { } ''
+  launchOrigin = pkgs.runCommand "launch-origin" {
+    nativeBuildInputs = [ pkgs.nodejs pkgs.python3 ];
+  } ''
+    src=${./launch-origin}
+    node --test $src/main.test.mjs
+    python3 -B -m unittest discover -s $src -p 'test_*.py' -v
     mkdir -p $out/share/launch-origin
-    cp ${./launch-origin}/*.py ${./launch-origin}/*.js $out/share/launch-origin/
+    cp $src/*.py $src/*.js $out/share/launch-origin/
   '';
   # kitty's OS windows come back after a crash on the screen and desktop they
   # were on; system/kitty-resurrect/service.py explains the three parts.

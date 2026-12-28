@@ -1,14 +1,18 @@
 diff --git a/src/activation.cpp b/src/activation.cpp
 --- a/src/activation.cpp
 +++ b/src/activation.cpp
-@@ -308,7 +308,14 @@ void Workspace::activateWindow(Window *window, bool force)
+@@ -308,7 +308,18 @@ void Workspace::activateWindow(Window *window, bool force)
      raiseWindow(window);
      if (!window->isOnCurrentDesktop()) {
          ++block_focus;
 -        switch (options->activationDesktopPolicy()) {
 +        auto policy = options->activationDesktopPolicy();
-+        // Keep kitty on its assigned desktop, including when the task manager
-+        // or an activation token requests focus from a different desktop.
++        // Keep kitty on its assigned desktop when explicitly activated (task
++        // manager click, KWin script, Alt+Tab, or a valid user-initiated
++        // xdg_activation_v1 token). Unprivileged/background xdg_activation_v1
++        // attention requests (including Kitty bell alerts while m_activeWindow
++        // is nullptr) are rejected by requestToken()/mayActivate() below and
++        // turned into demandAttention(), so they cannot reach this branch.
 +        if (policy == Options::ActivationDesktopPolicy::BringToCurrentDesktop
 +            && window->resourceClass() == QStringLiteral("kitty")) {
 +            policy = Options::ActivationDesktopPolicy::SwitchToOtherDesktop;
@@ -17,3 +21,51 @@ diff --git a/src/activation.cpp b/src/activation.cpp
          case Options::ActivationDesktopPolicy::SwitchToOtherDesktop:
              VirtualDesktopManager::self()->setCurrent(window->desktops().constLast(), window->output());
              break;
+@@ -577,7 +588,11 @@
+ 
+ bool Workspace::mayActivate(Window *window, const QString &token) const
+ {
+-    if (!m_activeWindow) {
++    // When no window is active (empty desktop, window close, or script focus
++    // reset), still require an activation token for off-desktop windows so
++    // background xdg_activation_v1 attention/bell requests fall back to
++    // demandAttention() instead of stealing focus and switching desktops (#98).
++    if (!m_activeWindow && window->isOnCurrentDesktop()) {
+         return true;
+     }
+ 
+@@ -586,7 +601,7 @@ bool Workspace::mayActivate(Window *window, const QString &token) const
+         return true;
+     }
+ 
+-    if (m_activeWindow->hasTransient(window, true)) {
++    if (m_activeWindow && m_activeWindow->hasTransient(window, true)) {
+         return true;
+     }
+ 
+@@ -620,7 +635,7 @@ bool Workspace::mayActivate(Window *window, const QString &token) const
+     // If a layer shell surface could be closed by the compositor because it didn't get input
+     // focus, then perhaps we wouldn't need this special case.
+     if (const auto layerShellWindow = qobject_cast<LayerShellV1Window *>(window)) {
+-        if (m_activeWindow->output() == window->output()) {
++        if (m_activeWindow && m_activeWindow->output() == window->output()) {
+             const LayerSurfaceV1Interface *layerSurface = layerShellWindow->shellSurface();
+             switch (layerSurface->layer()) {
+             case LayerSurfaceV1Interface::BackgroundLayer:
+diff --git a/src/xdgactivationv1.cpp b/src/xdgactivationv1.cpp
+--- a/src/xdgactivationv1.cpp
++++ b/src/xdgactivationv1.cpp
+@@ -60,8 +60,11 @@ QString XdgActivationV1Integration::requestToken(bool isPrivileged, SurfaceInter
+ {
+     auto window = waylandServer()->findWindow(surface);
+     if (!isPrivileged) {
+-        const bool allowed = !workspace()->activeWindow()
+-            || workspace()->activeWindow()->surface() == surface
++        // Do not mint unprivileged activation tokens via the null-activeWindow
++        // fallback for surfaceless or off-desktop requests (such as background
++        // Kitty bell attention alerts while m_activeWindow == nullptr; #98).
++        const bool allowed = (!workspace()->activeWindow() && window && window->isOnCurrentDesktop())
++            || (workspace()->activeWindow() && workspace()->activeWindow()->surface() == surface)
+             || (input()->lastInteractionSerial() <= serial && waylandServer()->display()->serial() >= serial);
+         if (!allowed) {
+             qCDebug(KWIN_CORE) << "Cannot grant a token to" << window;

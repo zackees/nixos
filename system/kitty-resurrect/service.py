@@ -185,10 +185,12 @@ class Service(dbus.service.Object):
         self.windows = []      # KWin's latest view of the kitty windows
         self.mapping = {}      # KWin internalId -> (kitty pid, os window id)
         self.pending = {}      # restore tag -> placement, until KWin claims it
+        self.in_flight = set() # restore tags created until Placed() finishes
         self.placed = set()    # tags kitty may drop again
         self.claimed = 0
         self.restoring = False
         self.closed_timer = None
+        self.finish_timer = None
         # Safeguards (docs/kitty-resurrect-safeguards.md).
         self.outputs = None    # KWin script's last output report
         self.outputs_changed = 0.0
@@ -212,6 +214,19 @@ class Service(dbus.service.Object):
         # pairing that failed on KWin's update gets another go here.
         GLib.timeout_add_seconds(10, self.rematch)
 
+    def _cancel_finish_timer(self):
+        if self.finish_timer is not None:
+            GLib.source_remove(self.finish_timer)
+            self.finish_timer = None
+
+    def _flush_active_tags(self):
+        """Unpin all pending and claimed-but-unplaced restore tags."""
+        tags = set(self.pending.keys()) | self.in_flight
+        if tags:
+            self._unpin_tags(tags)
+        self.pending.clear()
+        self.in_flight.clear()
+
     def off(self):
         """Kill switch, honored before any work. Logs and unloads once."""
         reason = sg.disabled(os.environ, sg.kill_file())
@@ -220,12 +235,27 @@ class Service(dbus.service.Object):
             if self.attempt_timer is not None:
                 GLib.source_remove(self.attempt_timer)
                 self.attempt_timer = None
+            self._cancel_finish_timer()
+            self._flush_active_tags()
+            self.restoring = False
             self.unload_script()
         elif not reason and self.off_reason:
             log("kitty-resurrect: kill switch removed; loading the KWin script again")
             GLib.idle_add(self.load_script)
         self.off_reason = reason
         return reason is not None
+
+    def _unpin_tags(self, tags):
+        """Atomically record tags in kitty-resurrect-unpin so Kitty clears their titles."""
+        tags = [t for t in tags if t]
+        if not tags:
+            return
+        self.placed.update(tags)
+        unpin = RUNTIME / "kitty-resurrect-unpin"
+        unpin.parent.mkdir(parents=True, exist_ok=True)
+        tmp = unpin.with_name("." + unpin.name)
+        tmp.write_text("\n".join(sorted(self.placed)) + "\n")
+        os.replace(tmp, unpin)
 
     def watch(self):
         try:
@@ -280,11 +310,8 @@ class Service(dbus.service.Object):
     @dbus.service.method(NAME, in_signature="s", out_signature="")
     def Placed(self, tag):
         # kitty drops the tag and the title follows the shell again.
-        self.placed.add(tag)
-        unpin = RUNTIME / "kitty-resurrect-unpin"
-        tmp = unpin.with_name("." + unpin.name)
-        tmp.write_text("\n".join(sorted(self.placed)) + "\n")
-        os.replace(tmp, unpin)
+        self.in_flight.discard(tag)
+        self._unpin_tags([tag])
 
     @dbus.service.method(NAME, in_signature="i", out_signature="",
                          async_callbacks=("reply", "error"))
@@ -481,6 +508,8 @@ class Service(dbus.service.Object):
         windows = sorted(data.get("windows", []), key=lambda k: k["id"])
         if retire_after:
             retire(target)   # before launching: never restore the same state twice
+        self._cancel_finish_timer()
+        self._flush_active_tags()
         self.restoring = True
         self.pending, self.claimed = {}, 0
         self.cancel_closed()
@@ -492,6 +521,7 @@ class Service(dbus.service.Object):
         for index, k in enumerate(windows):
             tag = f"kitty-resurrect:{stamp}:{index}"
             self.pending[tag] = places.get(str(k["id"]))
+            self.in_flight.add(tag)
             path = sessions / f"{index}.kitty-session"
             path.write_text(tag_session(k["session"], tag))
             # A unit of its own: the kitty this starts must not live in this
@@ -509,23 +539,27 @@ class Service(dbus.service.Object):
                 start_new_session=True)
 
         def finish():
-            if self.pending:
-                log(f"{len(self.pending)} restored window(s) never claimed a place")
+            self.finish_timer = None
+            unclaimed = len(self.pending)
+            if unclaimed:
+                log(f"{unclaimed} restored window(s) never claimed a place")
             if attempt is not None and self.ledger.attempts and \
                     self.ledger.attempts[-1].get("outcome") == "started":
-                outcome = "failed" if self.pending else "ok"
-                reason = f"unclaimed={len(self.pending)}" if self.pending else "all-claimed"
+                outcome = "failed" if unclaimed else "ok"
+                reason = f"unclaimed={unclaimed}" if unclaimed else "all-claimed"
                 self.ledger.finish(outcome, time.time(), reason)
                 log(sg.summary(attempt, sg.MAX_ATTEMPTS, outcome, reason, None))
+            # Always release remaining pending and claimed-but-unplaced tags so
+            # Kitty never stays permanently pinned on kitty-resurrect:* (#99).
+            self._flush_active_tags()
             self.restoring = False
-            self.pending.clear()
             shutil.rmtree(sessions, ignore_errors=True)
             subprocess.Popen(["notify-send", "-a", "kitty", "-i", "kitty",
                               "Terminals restored",
                               f"{len(windows)} kitty window(s) from before the crash."])
             return False
 
-        GLib.timeout_add(CLAIM_TIMEOUT_MS, finish)
+        self.finish_timer = GLib.timeout_add(CLAIM_TIMEOUT_MS, finish)
 
 
 def tag_session(session, tag):
@@ -596,6 +630,8 @@ def main():
                             dbus_interface="org.freedesktop.DBus", arg0="org.kde.KWin")
 
     def stop():
+        service._cancel_finish_timer()
+        service._flush_active_tags()
         try:
             scripting().unloadScript(PLUGIN)
         except dbus.DBusException:
