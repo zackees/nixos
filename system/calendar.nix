@@ -9,15 +9,35 @@ let
   python = pkgs.python3.withPackages (p: [
     p.google-auth p.requests p.icalendar p.dbus-python
   ]);
+  pyrighterVersion = "0.3.0";
+  pyrighter = pkgs.stdenvNoCC.mkDerivation {
+    pname = "pyrighter";
+    version = pyrighterVersion;
+    src = pkgs.fetchurl {
+      url = "https://github.com/forge-ci/pyrighter/releases/download/v${pyrighterVersion}/pyrighter-${pyrighterVersion}-py3-none-any.whl";
+      hash = "sha256-jN44Jig39F416a+eWrfd5QE0G2mKrWvTnBud8fN7Sn8=";
+    };
+    nativeBuildInputs = [ pkgs.unzip pkgs.makeWrapper ];
+    unpackPhase = ''
+      unzip -q $src -d unpacked
+    '';
+    installPhase = ''
+      mkdir -p $out/lib $out/bin
+      cp -r unpacked/pyrighter $out/lib/pyrighter
+      makeWrapper ${pkgs.nodejs}/bin/node $out/bin/pyrighter \
+        --add-flags "$out/lib/pyrighter/index.js"
+    '';
+    meta.mainProgram = "pyrighter";
+  };
   # The calendar scripts, copied to the store only once they pass Ruff,
-  # basedpyright (see calendar-py/pyproject.toml) and their tests. A lint or
+  # pyrighter (see calendar-py/pyproject.toml) and their tests. A lint or
   # type error therefore fails `nixos-rebuild build` instead of shipping.
   calendarPy = pkgs.runCommand "calendar-py" {
     nativeBuildInputs = [
       (pkgs.python3.withPackages (p: [
         p.google-auth p.requests p.icalendar p.dbus-python p.types-requests
       ]))
-      pkgs.ruff pkgs.basedpyright
+      pkgs.ruff pyrighter
     ];
     TZDIR = "${pkgs.tzdata}/share/zoneinfo";
   } ''
@@ -25,7 +45,7 @@ let
     export HOME=$TMPDIR
     ruff check --no-cache .
     ruff format --check --no-cache .
-    basedpyright
+    pyrighter
     python -m unittest -v
     rm -rf __pycache__ test_*.py
     cp -r . $out

@@ -6,10 +6,11 @@ Prints one JSON `Feed` for the panel widget, which reruns this every 30 s.
 import html
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from enum import StrEnum
+from enum import Enum
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from calendar_ical import IcalEvent, parse_events
@@ -41,7 +42,7 @@ BREAK_PATTERN = re.compile(r"<\s*(?:br|/p|/div|/li)\s*/?>", re.IGNORECASE)
 FOLLOWING_WINDOW = timedelta(hours=1)
 
 
-class Status(StrEnum):
+class Status(Enum):
     """Where an event sits relative to now."""
 
     PAST = "past"
@@ -50,12 +51,55 @@ class Status(StrEnum):
     ALL_DAY = "all-day"
 
 
-class LinkKind(StrEnum):
+class LinkKind(Enum):
     """What clicking an agenda row opens."""
 
     ZOOM = "Zoom"
     CALENDAR = "Calendar"
     NONE = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Contacts:
+    """Emails and phone numbers extracted from an event."""
+
+    emails: list[str]
+    phones: list[str]
+
+
+class RowWire(TypedDict):
+    """JSON representation of one agenda row."""
+
+    title: str
+    time: str
+    start: float
+    end: float
+    all_day: bool
+    status: str
+    meeting: bool
+    location: str
+    url: str
+    link_kind: str
+    join_url: str
+    details: str
+    emails: list[str]
+    phones: list[str]
+    tomorrow: bool
+
+
+class FeedWire(TypedDict):
+    """JSON representation of the agenda feed."""
+
+    date: str
+    events: list[RowWire]
+    done: list[RowWire]
+    tomorrow: list[RowWire]
+    next: RowWire | None
+    live: bool
+    following: RowWire | None
+    next_label: str
+    countdown: str
+    error: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +137,26 @@ class Row:
     # Listed under Tomorrow; the widget colours these apart from today's.
     tomorrow: bool
 
+    def to_wire(self) -> RowWire:
+        """Serialize this row for the JSON feed."""
+        return {
+            "title": self.title,
+            "time": self.time,
+            "start": self.start,
+            "end": self.end,
+            "all_day": self.all_day,
+            "status": self.status.value,
+            "meeting": self.meeting,
+            "location": self.location,
+            "url": self.url,
+            "link_kind": self.link_kind.value,
+            "join_url": self.join_url,
+            "details": self.details,
+            "emails": self.emails,
+            "phones": self.phones,
+            "tomorrow": self.tomorrow,
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class Feed:
@@ -113,6 +177,21 @@ class Feed:
     next_label: str
     countdown: str
     error: str
+
+    def to_wire(self) -> FeedWire:
+        """Serialize the feed for stdout JSON output."""
+        return {
+            "date": self.date,
+            "events": [row.to_wire() for row in self.events],
+            "done": [row.to_wire() for row in self.done],
+            "tomorrow": [row.to_wire() for row in self.tomorrow],
+            "next": self.next.to_wire() if self.next is not None else None,
+            "live": self.live,
+            "following": self.following.to_wire() if self.following is not None else None,
+            "next_label": self.next_label,
+            "countdown": self.countdown,
+            "error": self.error,
+        }
 
 
 def _is_zoom(host: str) -> bool:
@@ -155,7 +234,7 @@ def _unique(items: list[str]) -> list[str]:
     return list(dict.fromkeys(items))[:CONTACT_LIMIT]
 
 
-def contacts(event: IcalEvent) -> tuple[list[str], list[str]]:
+def contacts(event: IcalEvent) -> Contacts:
     """Return the emails and phone numbers written in the event.
 
     URLs are removed first so an address inside a link is not mistaken for
@@ -169,7 +248,7 @@ def contacts(event: IcalEvent) -> tuple[list[str], list[str]]:
     emails = _unique([match.group(0).rstrip(".") for match in EMAIL_PATTERN.finditer(text)])
     numbers = (match.group(0).strip() for match in PHONE_PATTERN.finditer(text))
     phones = _unique([n for n in numbers if sum(c.isdigit() for c in n) >= PHONE_DIGITS])
-    return emails, phones
+    return Contacts(emails=emails, phones=phones)
 
 
 def event_link(event: IcalEvent) -> Link:
@@ -230,7 +309,7 @@ def _row(event: IcalEvent, day: date, now: datetime) -> Row | None:
         and not event.transparent
         and event.event_type not in BLOCK_EVENT_TYPES
     )
-    emails, phones = contacts(event)
+    event_contacts = contacts(event)
     return Row(
         title=event.summary or "Untitled meeting",
         time=label,
@@ -244,8 +323,8 @@ def _row(event: IcalEvent, day: date, now: datetime) -> Row | None:
         link_kind=link.kind,
         join_url=zoom_join_url(link.url) if link.kind is LinkKind.ZOOM else "",
         details=plain_text(event.description),
-        emails=emails,
-        phones=phones,
+        emails=event_contacts.emails,
+        phones=event_contacts.phones,
         tomorrow=start.date() > now.astimezone().date(),
     )
 
@@ -364,7 +443,7 @@ def main() -> None:
     except (OSError, ValueError):  # ParseError is a ValueError
         # Do not log calendar contents, private meeting URLs, or parser exceptions.
         feed = _failure("Calendar unavailable", "Calendar could not be read. The sync will retry.")
-    print(json.dumps(asdict(feed)))  # noqa: T201 -- stdout is the widget's feed
+    print(json.dumps(feed.to_wire()))  # noqa: T201 -- stdout is the widget's feed
 
 
 if __name__ == "__main__":
