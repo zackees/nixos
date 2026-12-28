@@ -307,10 +307,6 @@ toggle do not disturb=none,none,Toggle do not disturb
 [services][org.kde.krunner.desktop]
 _launch=Alt+Space
 
-[services][org.kde.spectacle.desktop]
-CurrentMonitorScreenShot=none
-OpenWithoutScreenshot=none
-
 [services][plasma-manager-commands.desktop]
 desktop-move-left=Meta+Ctrl+Alt+Left
 desktop-move-right=Meta+Ctrl+Alt+Right

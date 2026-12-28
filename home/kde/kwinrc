@@ -15,7 +15,7 @@ Id_9=Desktop_9
 Name_1=Main
 Name_10=forge-ci
 Name_11=Soldr/Zccache
-Name_12=Zach Adams Effect
+Name_12=Tax
 Name_13=Hermes
 Name_2=NixOS & Hermes
 Name_3=TWP
@@ -929,5 +929,5 @@ PerOutputVirtualDesktops=true
 RollOverDesktops=false
 
 [Xwayland]
-Scale=1
+Scale=1.95
 XwaylandEisNoPromptApps=test_x11_hotkey_layout,cua-driver,xdotool
