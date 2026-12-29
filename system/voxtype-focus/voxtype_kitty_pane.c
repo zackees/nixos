@@ -17,6 +17,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#ifndef VOXTYPE_DEFAULT_SELECT_PANE_PY
+#define VOXTYPE_DEFAULT_SELECT_PANE_PY "/home/niteris/.local/libexec/voxtype-focus/select_pane.py"
+#endif
+
 static int is_digits(const char *s) {
     if (!s || !*s)
         return 0;
@@ -141,19 +145,20 @@ int main(int argc, char *argv[]) {
     if (is_recall && !is_digits(sub))
         return 0;
 
+    const char *select_py = getenv("VOXTYPE_SELECT_PANE_PY");
+    if (!select_py || !*select_py)
+        select_py = VOXTYPE_DEFAULT_SELECT_PANE_PY;
+    const char *title = getenv("VOXTYPE_TARGET_TITLE");
+    if (!title) title = "";
+
     char *frame = NULL;
     size_t flen = 0, fcap = 0;
     append_str(&frame, &flen, &fcap, "\x1bP@kitty-cmd");
     if (is_capture) {
-        const char *select_py = getenv("VOXTYPE_SELECT_PANE_PY");
-        if (!select_py || !*select_py)
-            select_py = "/home/niteris/.local/libexec/voxtype-focus/select_pane.py";
         const char *rx = getenv("VOXTYPE_TARGET_REL_X");
         const char *ry = getenv("VOXTYPE_TARGET_REL_Y");
-        const char *title = getenv("VOXTYPE_TARGET_TITLE");
         if (!rx || !*rx) rx = "0.5";
         if (!ry || !*ry) ry = "0.5";
-        if (!title) title = "";
 
         append_str(&frame, &flen, &fcap,
                    "{\"cmd\":\"kitten\",\"version\":[0,50,0],\"no_response\":false,\"payload\":{\"kitten\":");
@@ -166,10 +171,17 @@ int main(int argc, char *argv[]) {
         append_json_str(&frame, &flen, &fcap, title);
         append_str(&frame, &flen, &fcap, "]}}");
     } else {
+        /* Recall via select_pane.py (never Kitty's focus-window RC command,
+         * which hardcodes switch_os_window_if_needed=True and can yank focus
+         * to another OS window / virtual desktop via xdg_activation_v1). */
         append_str(&frame, &flen, &fcap,
-                   "{\"cmd\":\"focus-window\",\"version\":[0,50,0],\"no_response\":false,\"payload\":{\"match\":\"id:");
-        append_str(&frame, &flen, &fcap, sub);
-        append_str(&frame, &flen, &fcap, "\"}}");
+                   "{\"cmd\":\"kitten\",\"version\":[0,50,0],\"no_response\":false,\"payload\":{\"kitten\":");
+        append_json_str(&frame, &flen, &fcap, select_py);
+        append_str(&frame, &flen, &fcap, ",\"args\":[\"recall\",");
+        append_json_str(&frame, &flen, &fcap, sub);
+        append_ch(&frame, &flen, &fcap, ',');
+        append_json_str(&frame, &flen, &fcap, title);
+        append_str(&frame, &flen, &fcap, "]}}");
     }
     append_str(&frame, &flen, &fcap, "\x1b\\");
 
@@ -236,6 +248,7 @@ int main(int argc, char *argv[]) {
     free(frame);
 
     char resp[65536];
+    resp[0] = '\0';
     size_t rlen = 0;
     while (rlen < sizeof(resp) - 1) {
         ssize_t r = recv(fd, resp + rlen, sizeof(resp) - 1 - rlen, 0);

@@ -26,7 +26,10 @@ case "${1:-}" in
       ''|*[!0-9]*) exit 0 ;;
     esac
     exec "$kitten_bin" @ --to "unix:@kitty-$pid" \
-      focus-window --match "id:$sub"
+      kitten "$select_py" \
+      recall \
+      "$sub" \
+      "${VOXTYPE_TARGET_TITLE:-}"
     ;;
   *)
     exit 2
