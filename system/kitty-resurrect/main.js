@@ -41,6 +41,16 @@ function isKitty(w) {
     return w && w.normalWindow && !w.transient && String(w.resourceClass) === "kitty";
 }
 
+// Track focus before a newly restored window steals it so background placement
+// under ActivationDesktopPolicy=BringToCurrentDesktop never leaves focus on an
+// off-desktop window or pulls it back onto the active desktop (#104).
+let activeId = workspace.activeWindow ? String(workspace.activeWindow.internalId) : "";
+let previousActiveId = "";
+
+// Declared before place() so QJSEngine emits zero use-before-declaration
+// warnings on script load (#105).
+const pendingTiles = new Map();
+
 // Creation order of the windows mapped while this script runs. kitty numbers
 // its OS windows in creation order too, which lets the service pair them
 // exactly even when every title is the same. Windows that predate the
@@ -76,6 +86,7 @@ function describe(w) {
         id: String(w.internalId), pid: w.pid, caption: w.caption,
         output: w.output ? w.output.name : "",
         desktops: w.desktops.map(d => d.id),
+        desktopNames: w.desktops.map(d => String(d.name || "")),
         x: g.x, y: g.y, width: g.width, height: g.height,
         minimized: w.minimized, active: workspace.activeWindow === w,
         seq: order[String(w.internalId)] ?? -1,
@@ -90,14 +101,77 @@ function push(gone) {
     callDBus(NAME, PATH, NAME, "Update", JSON.stringify(live.map(describe)));
 }
 
-function place(w, p) {
+function hasPlacement(p) {
+    if (!p) return false;
+    return Boolean(
+        p.output ||
+        (Array.isArray(p.desktops) && p.desktops.length) ||
+        (Array.isArray(p.desktopNames) && p.desktopNames.length) ||
+        p.desktopName ||
+        p.createDesktopName
+    );
+}
+
+function findDesktopByName(name) {
+    const needle = String(name || "").trim().toLowerCase();
+    if (!needle) return null;
+    return workspace.desktops.find(d => String(d.name || "").trim().toLowerCase() === needle) || null;
+}
+
+function resolveDesktops(p) {
+    if (Array.isArray(p.desktops) && p.desktops.length) {
+        const byId = workspace.desktops.filter(d => p.desktops.includes(d.id));
+        if (byId.length) return byId;
+    }
+    const wantedNames = [];
+    if (Array.isArray(p.desktopNames)) wantedNames.push(...p.desktopNames);
+    if (p.desktopName) wantedNames.push(p.desktopName);
+    if (wantedNames.length) {
+        const matched = [];
+        for (const n of wantedNames) {
+            const d = findDesktopByName(n);
+            if (d && !matched.includes(d)) matched.push(d);
+        }
+        if (matched.length) return matched;
+    }
+    if (p.createDesktopName) {
+        const existing = findDesktopByName(p.createDesktopName);
+        if (existing) return [existing];
+        if (typeof workspace.createDesktop === "function") {
+            const created = workspace.createDesktop(workspace.desktops.length, String(p.createDesktopName));
+            if (created) return [created];
+            const after = findDesktopByName(p.createDesktopName);
+            if (after) return [after];
+        }
+    }
+    return [];
+}
+
+function restorePriorFocus(w, priorId) {
+    if (workspace.activeWindow !== w) return;
+    const prior = priorId ? workspace.windowList().find(x => String(x.internalId) === priorId) : null;
+    const priorOutput = prior ? liveOutput(prior.output) : null;
+    const visible = prior && prior !== w && !prior.minimized &&
+        (prior.onAllDesktops || (priorOutput && prior.desktops.includes(workspace.currentDesktopForScreen(priorOutput)))) &&
+        (!prior.activities || !prior.activities.length || prior.activities.includes(workspace.currentActivity));
+    workspace.activeWindow = visible ? prior : null;
+}
+
+function place(w, p, priorFocusId) {
     const output = outputByName(p.output);
+    const targetOutput = output || liveOutput(w.output);
+    const desktops = resolveDesktops(p);
+    const background = desktops.length > 0 && targetOutput &&
+        !desktops.includes(workspace.currentDesktopForScreen(targetOutput));
+    if (background || (output && w.output !== output)) {
+        restorePriorFocus(w, priorFocusId);
+    }
     if (output && w.output !== output) workspace.sendClientToScreen(w, output);
-    const desktops = workspace.desktops.filter(d => p.desktops.includes(d.id));
     if (desktops.length) w.desktops = desktops;
     // Only when the saved rectangle still lands on that screen; after a
     // monitor change KWin's own placement beats a window off in the void.
-    if (output) {
+    if (output && typeof p.x === "number" && typeof p.y === "number" &&
+        typeof p.width === "number" && typeof p.height === "number") {
         const s = output.geometry;
         if (p.x >= s.x && p.y >= s.y && p.x < s.x + s.width && p.y < s.y + s.height)
             w.frameGeometry = {x: p.x, y: p.y, width: p.width, height: p.height};
@@ -112,8 +186,6 @@ function place(w, p) {
     }
     if (p.minimized) w.minimized = true;
 }
-
-const pendingTiles = new Map();
 
 function applyPendingTiles() {
     for (const [w, t] of pendingTiles) {
@@ -147,14 +219,16 @@ function claim(w) {
     const tag = String(w.caption);
     if (!tag.startsWith(TAG) || claimed.has(tag)) return;
     claimed.add(tag);
-    callDBus(NAME, PATH, NAME, "Claim", String(w.internalId), tag, guard("Claim reply", function (placement) {
+    const id = String(w.internalId);
+    const priorFocus = activeId === id ? previousActiveId : activeId;
+    callDBus(NAME, PATH, NAME, "Claim", id, tag, guard("Claim reply", function (placement) {
         const p = placement ? JSON.parse(placement) : null;
-        if (p && p.output) place(w, p);
+        if (hasPlacement(p)) place(w, p, priorFocus);
         // kitty's first configure lands after this and resets the size and
         // position; the service's Delay is the only timer a KWin script has.
         callDBus(NAME, PATH, NAME, "Delay", 800, guard("Delay reply", function () {
             try {
-                if (p && p.output && workspace.windowList().includes(w)) place(w, p);
+                if (hasPlacement(p) && workspace.windowList().includes(w)) place(w, p, priorFocus);
             } finally {
                 // Always release the service's wait, even if placing failed.
                 callDBus(NAME, PATH, NAME, "Placed", tag);
@@ -183,7 +257,14 @@ workspace.windowRemoved.connect(guard("windowRemoved", function (w) {
     push(w);
     delete order[String(w.internalId)];
 }));
-workspace.windowActivated.connect(guard("windowActivated", function (w) { if (isKitty(w)) push(); }));
+workspace.windowActivated.connect(guard("windowActivated", function (w) {
+    const id = w ? String(w.internalId) : "";
+    if (id !== activeId) {
+        previousActiveId = activeId;
+        activeId = id;
+    }
+    if (isKitty(w)) push();
+}));
 guard("startup", push)();
 
 // The service restores only while the outputs look healthy and settled

@@ -228,7 +228,7 @@ let
     node --test $src/main.test.mjs
     HOME=$TMPDIR python3 -B -m unittest discover -s $src -p 'test_*.py' -v
     mkdir -p $out/share/kitty-resurrect
-    cp $src/service.py $src/safeguards.py $src/watchdog.py $src/kitty_snapshot.py $src/main.js \
+    cp $src/service.py $src/safeguards.py $src/watchdog.py $src/placement.py $src/kitty_snapshot.py $src/main.js \
       $out/share/kitty-resurrect/
   '';
   kittyResurrectCli = pkgs.writeShellApplication {
@@ -1673,6 +1673,7 @@ in
           pgrep = "${pkgs.procps}/bin/pgrep";
           timeout = "${pkgs.coreutils}/bin/timeout";
           systemd_run = "${pkgs.systemd}/bin/systemd-run";
+          zenity = "${pkgs.zenity}/bin/zenity";
         }} "$out/bin/zoom"
       '';
     })
@@ -4021,6 +4022,12 @@ in
         # Global by nature -- the keyboard "Switch One Desktop" shortcuts
         # and the pager wheel stop there too.
         configFile.kwinrc.Windows.RollOverDesktops = false;
+
+        # kitty-resurrect owns Kitty window restoration onto each terminal's
+        # own virtual desktop once KDE is ready (#105). Without this, Plasma's
+        # fallback session restore spawns a competing bare `kitty --single-instance`
+        # ~10 s earlier on the login desktop.
+        configFile.ksmserverrc.General.excludeApps = "kitty,kitty.desktop";
 
         # Mouse back = previously shown desktop, forward = redo or next (#61),
         # when clicked on the desktop background. Plasma keys desktop mouse actions by the

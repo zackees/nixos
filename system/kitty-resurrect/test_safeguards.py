@@ -162,5 +162,59 @@ class SelfObservation(Base):
         self.assertEqual(json.loads(self.path.read_text())["attempts"][0]["outcome"], "started")
 
 
+class KdeReadiness(Base):
+    desktops = [{"id": "Desktop_1", "name": "Main"}]
+
+    def test_ready_when_all_signals_ok(self):
+        self.assertIsNone(
+            sg.kde_not_ready(
+                kwin_desktops=self.desktops,
+                script_loaded=True,
+                plasmashell_ready=True,
+                plasma_manager_running=False,
+                outputs_reason=None,
+            )
+        )
+
+    def test_waits_for_outputs_first(self):
+        self.assertEqual(
+            sg.kde_not_ready(self.desktops, True, True, False, "outputs-settling"),
+            "outputs-settling",
+        )
+
+    def test_waits_when_kwin_script_unloaded(self):
+        self.assertEqual(
+            sg.kde_not_ready(self.desktops, False, True, False, None),
+            "kwin-script-unloaded",
+        )
+
+    def test_waits_when_no_virtual_desktops(self):
+        self.assertEqual(
+            sg.kde_not_ready([], True, True, False, None),
+            "no-virtual-desktops",
+        )
+
+    def test_waits_while_plasma_manager_running(self):
+        self.assertEqual(
+            sg.kde_not_ready(self.desktops, True, True, True, None),
+            "plasma-manager-running",
+        )
+
+    def test_waits_until_plasmashell_ready(self):
+        self.assertEqual(
+            sg.kde_not_ready(self.desktops, True, False, False, None),
+            "plasmashell-not-ready",
+        )
+
+    def test_transient_readiness_reasons_do_not_burn_attempts(self):
+        self.assertTrue(sg.is_transient_readiness_reason("plasma-manager-running"))
+        self.assertTrue(sg.is_transient_readiness_reason("plasmashell-not-ready"))
+        self.assertTrue(sg.is_transient_readiness_reason("no-virtual-desktops"))
+        self.assertTrue(sg.is_transient_readiness_reason("kwin-script-unloaded"))
+        self.assertTrue(sg.is_transient_readiness_reason("outputs-settling"))
+        self.assertFalse(sg.is_transient_readiness_reason("session-inactive"))
+        self.assertFalse(sg.is_transient_readiness_reason("output-degraded"))
+
+
 if __name__ == "__main__":
     unittest.main()

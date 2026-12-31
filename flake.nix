@@ -128,13 +128,21 @@
     nixosConfigurations.nixos = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
 
-      # configuration.nix reaches plasma-manager through this.
-      specialArgs = { inherit inputs; };
+      # configuration.nix reaches plasma-manager through this; downgrade-guard
+      # records the built commit timestamp and rev in /etc/nixos-config-meta.json.
+      specialArgs = {
+        inherit inputs;
+        flakeMeta = {
+          lastModified = self.lastModified or 0;
+          rev = self.rev or self.dirtyRev or "dirty";
+        };
+      };
 
       modules = [
         ./system/configuration.nix
         ./system/talos-bar.nix
         ./system/initrd-guard.nix
+        ./system/downgrade-guard.nix
         inputs.client-skills.nixosModules.consent-sudo
         home-manager.nixosModules.home-manager
       ];

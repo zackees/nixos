@@ -30,6 +30,15 @@ need a secret in the config, use `sops-nix` or `agenix` — never a plain
 still its own local git repo from before this one existed, now purely
 vestigial — ignore it, and do not "resync" it.)
 
+**`/home/niteris/dev/nixos` is the ONLY canonical checkout for `.#nixos`.**
+Never clone a second copy (e.g. `~/dev/zackees/nixos`) and switch from it —
+on 2026-12-27 a switch from a 14-day-old secondary clone silently downgraded
+the workstation, killed Session 2, and dropped `kitty-resurrect` token
+capture (`zackees/nixos#102`). `system/downgrade-guard.nix` wraps
+`nixos-rebuild` to refuse non-canonical or older-commit `switch`/`boot`/`test`
+runs against `#nixos` (`--rollback` always works; intentional overrides use
+`sudo -A env NIXOS_ALLOW_DOWNGRADE=1 nixos-rebuild ...`).
+
 **A new `.nix` file is invisible until `git add`.** Flakes only see files
 git tracks, so an uncommitted addition fails with an error that reads as if
 the file does not exist. Modifying an already-tracked file is fine.

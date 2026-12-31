@@ -19,9 +19,10 @@ apart from a camera that is switched off, so that case is manual:
 Never kills Zoom, never edits zoomus.conf while Zoom runs, and fails open:
 the wrapper uses the rank-0 profile if this script errors or times out.
 
-  pre                        -> profile lines for the wrapper (ENV k v / CONF k v)
-  watch UNIT                 -> observe one Zoom run, record the outcome
-  check-live [--recover] PID -> exit 0 if healthy, 1 if deadlocked/PA-orphaned
+  pre                  -> profile lines for the wrapper (ENV k v / CONF k v)
+  watch UNIT           -> observe one Zoom run, record the outcome (never kills)
+  check-live PID       -> read-only: exit 0 if healthy/in-meeting, 1 if wedged
+  recover [PID [WHY]]  -> gracefully stop (SIGTERM, then SIGKILL) a wedged Zoom
   status | step-down | reset
 """
 
@@ -79,6 +80,7 @@ SYS_POLL = 7
 SYS_FUTEX = 202
 SYS_RESTART_SYSCALL = 219
 PA_RESTART_MARGIN_US = 5_000_000
+MEETING_PORTS = {8801, 8802}  # Zoom's media ports, used over TCP when UDP is blocked
 
 
 # ── pure logic ──────────────────────────────────────────────────────────
@@ -189,15 +191,52 @@ def is_disconnected_pulse_poll(parsed: tuple[int, list[int]] | None) -> bool:
     return nr in (SYS_POLL, SYS_RESTART_SYSCALL) and len(args) >= 2 and args[1] == 1
 
 
+def has_meeting_socket(inodes: set[str], net_tables: dict[str, str]) -> bool:
+    """True if any owned socket inode is UDP or TCP to Zoom media ports 8801/8802."""
+    if not inodes:
+        return False
+    for table, text in net_tables.items():
+        for row in text.splitlines()[1:]:
+            cols = row.split()
+            if len(cols) < 10 or cols[9] not in inodes:
+                continue
+            if table.startswith("udp"):
+                return True
+            try:
+                if int(cols[2].rsplit(":", 1)[1], 16) in MEETING_PORTS:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def diagnose_live_zoom(
     main_samples: list[tuple[int | None, int | None]],
     *,
     zoom_start_us: int | None = None,
     pw_pulse_start_us: int | None = None,
     threaded_ml_syscalls: list[tuple[int, list[int]] | None] = (),
+    in_meeting: bool = False,
 ) -> str | None:
-    """Classify a live Zoom process as deadlocked, PulseAudio-orphaned, or healthy."""
-    if len(main_samples) >= 2:
+    """Classify an idle live Zoom process as deadlocked, PA-orphaned, or healthy.
+
+    Never flags a Zoom that is in an active meeting, and requires PulseAudio
+    corroboration (pipewire-pulse restarted after Zoom, or threaded-ml lost its
+    PulseAudio socket) before diagnosing main-thread-deadlock so transient CPU
+    or I/O stalls under heavy build load cannot false-trigger.
+    """
+    if in_meeting:
+        return None
+    pa_restarted = (
+        zoom_start_us is not None
+        and pw_pulse_start_us is not None
+        and pw_pulse_start_us > zoom_start_us + PA_RESTART_MARGIN_US
+    )
+    pa_disconnected = (
+        len(threaded_ml_syscalls) > 0
+        and all(is_disconnected_pulse_poll(s) for s in threaded_ml_syscalls)
+    )
+    if len(main_samples) >= 2 and (pa_restarted or pa_disconnected):
         addrs = [addr for addr, _ in main_samples]
         ctxts = [ctxt for _, ctxt in main_samples]
         if (
@@ -207,13 +246,7 @@ def diagnose_live_zoom(
             and all(c == ctxts[0] for c in ctxts)
         ):
             return "main-thread-deadlock"
-    if (
-        zoom_start_us is not None
-        and pw_pulse_start_us is not None
-        and pw_pulse_start_us > zoom_start_us + PA_RESTART_MARGIN_US
-        and len(threaded_ml_syscalls) > 0
-        and all(is_disconnected_pulse_poll(s) for s in threaded_ml_syscalls)
-    ):
+    if pa_restarted and pa_disconnected:
         return "pulseaudio-orphaned"
     return None
 
@@ -358,18 +391,84 @@ def pipewire_pulse_start_us() -> int | None:
     return int(raw) if raw.isdigit() and int(raw) > 0 else None
 
 
+def zoom_cgroup_pids(pid: int) -> list[int]:
+    """All `/opt/zoom/*` PIDs sharing `pid`'s cgroup (or `[pid]` as fallback)."""
+    pids: list[int] = []
+    cg_text = read_text(f"/proc/{pid}/cgroup") or ""
+    if "::" in cg_text:
+        cg = cg_text.strip().split("::", 1)[1]
+        procs = read_text(f"/sys/fs/cgroup{cg}/cgroup.procs") or ""
+        for line in procs.splitlines():
+            line = line.strip()
+            if not line.isdigit():
+                continue
+            p = int(line)
+            try:
+                if os.readlink(f"/proc/{p}/exe").startswith("/opt/zoom/"):
+                    pids.append(p)
+            except OSError:
+                continue
+    return pids or [pid]
+
+
+def is_zoom_in_meeting(pid: int) -> bool:
+    """True if any Zoom process in the unit holds `/dev/video*` or a media socket.
+
+    Scans every `/opt/zoom/*` process in the cgroup (matching priority-guard's
+    zoom_in_meeting heuristic) and fails safe: if `/proc/<pid>/fd` cannot be
+    inspected, assumes a meeting may be in progress.
+    """
+    inodes: set[str] = set()
+    netns_pid: int | None = None
+    for p in zoom_cgroup_pids(pid):
+        try:
+            fds = os.listdir(f"/proc/{p}/fd")
+        except OSError:
+            if p == pid:
+                return True
+            continue
+        netns_pid = p
+        for fd in fds:
+            try:
+                target = os.readlink(f"/proc/{p}/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith("/dev/video"):
+                return True
+            if target.startswith("socket:["):
+                inodes.add(target[8:-1])
+    if not inodes or netns_pid is None:
+        return False
+    net_tables: dict[str, str] = {}
+    for table in ("udp", "udp6", "tcp", "tcp6"):
+        text = read_text(f"/proc/{netns_pid}/net/{table}")
+        if text is not None:
+            net_tables[table] = text
+    return has_meeting_socket(inodes, net_tables)
+
+
 def check_live_pid(
     pid: int,
     *,
     include_pulse_check: bool = True,
-    samples: int = 4,
+    samples: int = 11,
     interval_s: float = 0.5,
 ) -> str | None:
-    """Return failure reason if live Zoom PID is wedged, or None if healthy."""
+    """Read-only check: return failure reason if an idle Zoom PID is wedged, else None."""
+    if is_zoom_in_meeting(pid):
+        return None
     s0 = sample_main_thread(pid)
     if s0 is None:
         return None
-    if s0[0] is not None:
+    stat_text = read_text(f"/proc/{pid}/stat") or ""
+    zoom_start = parse_proc_start_us(stat_text, os.sysconf("SC_CLK_TCK"))
+    ml = read_threaded_ml_syscalls(pid)
+    pw_start = pipewire_pulse_start_us()
+    pa_corroborated = (
+        (zoom_start is not None and pw_start is not None and pw_start > zoom_start + PA_RESTART_MARGIN_US)
+        or (bool(ml) and all(is_disconnected_pulse_poll(s) for s in ml))
+    )
+    if s0[0] is not None and pa_corroborated:
         taken = [s0]
         for _ in range(max(1, samples - 1)):
             time.sleep(interval_s)
@@ -379,39 +478,54 @@ def check_live_pid(
             taken.append(sn)
             if sn[0] != s0[0] or sn[1] != s0[1]:
                 break
-        why = diagnose_live_zoom(taken)
+        why = diagnose_live_zoom(
+            taken,
+            zoom_start_us=zoom_start,
+            pw_pulse_start_us=pw_start,
+            threaded_ml_syscalls=ml,
+            in_meeting=is_zoom_in_meeting(pid),
+        )
         if why:
             return why
     if include_pulse_check:
-        ml = read_threaded_ml_syscalls(pid)
-        if ml and all(is_disconnected_pulse_poll(s) for s in ml):
-            stat_text = read_text(f"/proc/{pid}/stat") or ""
-            zoom_start = parse_proc_start_us(stat_text, os.sysconf("SC_CLK_TCK"))
-            pw_start = pipewire_pulse_start_us()
-            return diagnose_live_zoom(
-                [s0],
-                zoom_start_us=zoom_start,
-                pw_pulse_start_us=pw_start,
-                threaded_ml_syscalls=ml,
-            )
+        return diagnose_live_zoom(
+            [s0],
+            zoom_start_us=zoom_start,
+            pw_pulse_start_us=pw_start,
+            threaded_ml_syscalls=ml,
+            in_meeting=is_zoom_in_meeting(pid),
+        )
     return None
 
 
 def recover_zoom(pid: int, unit: str | None = None, reason: str = "") -> None:
-    """Kill a deadlocked/PA-orphaned Zoom unit and clean up stale single-app socket."""
+    """Gracefully stop (SIGTERM -> 2 s grace -> SIGKILL) a confirmed wedged Zoom."""
     unit = unit or zoom_unit_for_pid(pid)
     if unit:
-        subprocess.run(["systemctl", "--user", "kill", "-s", "SIGKILL", unit],
+        subprocess.run(["systemctl", "--user", "kill", "-s", "SIGTERM", unit],
                        check=False, timeout=5)
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    grace = time.time() + 2.0
+    while os.path.exists(f"/proc/{pid}") and time.time() < grace:
+        time.sleep(0.05)
+    if os.path.exists(f"/proc/{pid}"):
+        if unit:
+            subprocess.run(["systemctl", "--user", "kill", "-s", "SIGKILL", unit],
+                           check=False, timeout=5)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    if unit:
         subprocess.run(["systemctl", "--user", "stop", unit],
                        check=False, timeout=10)
         subprocess.run(["systemctl", "--user", "reset-failed", unit],
                        check=False, timeout=5)
-    else:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
     deadline = time.time() + 2.0
     while os.path.exists(f"/proc/{pid}") and time.time() < deadline:
         time.sleep(0.05)
@@ -429,9 +543,9 @@ def recover_zoom(pid: int, unit: str | None = None, reason: str = "") -> None:
     if reason == "pulseaudio-orphaned":
         say("Zoom audio disconnected after PipeWire restart — restarting cleanly")
     elif reason == "main-thread-deadlock":
-        say("Zoom froze (main-thread deadlock) — resetting cleanly")
+        say("Zoom froze (main-thread deadlock) — restarting cleanly")
     else:
-        say(f"Reset unresponsive Zoom ({reason or 'unknown'})")
+        say(f"Restarted unresponsive Zoom ({reason or 'manual'})")
 
 
 def uses_llvmpipe(pid: int | str) -> bool:
@@ -468,7 +582,6 @@ def cmd_pre() -> None:
 def cmd_watch(unit: str, rank: int) -> None:
     started = time.time()
     why = None
-    recovered_deadlock = False
     for at in (20, 60, GOOD_S):
         time.sleep(max(0, started + at - time.time()))
         props = unit_props(unit)
@@ -478,20 +591,10 @@ def cmd_watch(unit: str, rank: int) -> None:
         if PROFILES[rank]["gpu"] and at >= 60 and zpid and uses_llvmpipe(zpid):
             why = "llvmpipe"
             break
-    while why is None:
-        props = unit_props(unit)
-        if props.get("ActiveState") != "active":
-            break
-        zpid = find_zoom_pid_in_unit(unit, props)
-        if zpid and check_live_pid(zpid, include_pulse_check=False) == "main-thread-deadlock":
-            recover_zoom(zpid, unit=unit, reason="main-thread-deadlock")
-            recovered_deadlock = True
-            break
+    while why is None and unit_props(unit).get("ActiveState") == "active":
         time.sleep(15)
     lived = time.time() - started
-    if recovered_deadlock:
-        why = None
-    elif why is None:
+    if why is None:
         why = classify(unit_props(unit), lived)
     state, action = record(load(), rank, why, time.time(), lived)
     save(state)
@@ -510,21 +613,32 @@ def cmd_watch(unit: str, rank: int) -> None:
 
 
 def cmd_check_live(argv: list[str]) -> int:
-    recover = False
-    args = [a for a in argv if a != "--recover"]
-    if len(args) != len(argv):
-        recover = True
-    if len(args) != 1 or not args[0].isdigit():
-        print("usage: zoom-guard check-live [--recover] PID", file=sys.stderr)
+    if len(argv) != 1 or not argv[0].isdigit():
+        print("usage: zoom-guard check-live PID", file=sys.stderr)
         return 2
-    pid = int(args[0])
-    why = check_live_pid(pid)
+    why = check_live_pid(int(argv[0]))
     if why is None:
         return 0
     print(why)
-    if recover:
-        recover_zoom(pid, reason=why)
     return 1
+
+
+def cmd_recover(argv: list[str]) -> int:
+    if argv and argv[0].isdigit():
+        pid = int(argv[0])
+        reason = argv[1] if len(argv) > 1 else "manual"
+    else:
+        out = subprocess.run(
+            ["pgrep", "-o", "-u", str(os.getuid()), "-x", "zoom"],
+            capture_output=True, text=True, check=False,
+        ).stdout.strip()
+        if not out.isdigit():
+            print("zoom is not running", file=sys.stderr)
+            return 1
+        pid = int(out)
+        reason = argv[0] if argv else "manual"
+    recover_zoom(pid, reason=reason)
+    return 0
 
 
 def main(argv: list[str]) -> int:
@@ -535,6 +649,8 @@ def main(argv: list[str]) -> int:
         cmd_watch(argv[2], int(argv[3]))
     elif cmd == "check-live":
         return cmd_check_live(argv[2:])
+    elif cmd == "recover":
+        return cmd_recover(argv[2:])
     elif cmd == "step-down":
         state, action = step_down(load(), time.time())
         save(state)

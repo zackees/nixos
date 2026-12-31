@@ -18,8 +18,19 @@ MAX_DELAY = 300
 WINDOW = 600            # s; BREAKER_FAILURES failures inside it open the breaker
 BREAKER_FAILURES = 3
 STABLE_FOR = 10         # s the output set must be unchanged before a restore
+READINESS_POLL_INTERVAL = 3   # s between KDE startup readiness polls (#105)
+READINESS_DEADLINE = 90       # s max wait for KDE/Plasma before normal skip (#105)
 
 KILL_ENV = "KITTY_RESURRECT_DISABLE"
+
+TRANSIENT_READINESS_REASONS = frozenset((
+    "no-output-report",
+    "outputs-settling",
+    "kwin-script-unloaded",
+    "no-virtual-desktops",
+    "plasma-manager-running",
+    "plasmashell-not-ready",
+))
 
 
 def kill_file(env=os.environ):
@@ -64,6 +75,32 @@ def outputs_unhealthy(outputs, session_active, changed, now, stable_for=STABLE_F
     if now - changed < stable_for:
         return "outputs-settling"
     return None
+
+
+def kde_not_ready(
+    kwin_desktops,
+    script_loaded,
+    plasmashell_ready,
+    plasma_manager_running,
+    outputs_reason,
+):
+    """Why KDE/Plasma/KWin is not yet ready for virtual-desktop restore (#105)."""
+    if outputs_reason:
+        return outputs_reason
+    if not script_loaded:
+        return "kwin-script-unloaded"
+    if not kwin_desktops:
+        return "no-virtual-desktops"
+    if plasma_manager_running:
+        return "plasma-manager-running"
+    if not plasmashell_ready:
+        return "plasmashell-not-ready"
+    return None
+
+
+def is_transient_readiness_reason(reason):
+    """True for normal KDE login startup waits that must not burn attempt_cap."""
+    return reason in TRANSIENT_READINESS_REASONS
 
 
 class Decision:

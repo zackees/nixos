@@ -26,6 +26,7 @@ ALWAYS_ON_DAEMONS: list[tuple[str, str]] = [
     ("system/cpu-heatmap.nix", "cpu-heatmap"),
     ("system/configuration.nix", "voxtypeDucking = pkgs.writeShellScriptBin"),
     ("system/build-storage-gc.nix", "build-storage-gc"),
+    ("system/zoom-guard.nix", "zoom-guard"),
 ]
 
 

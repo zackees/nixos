@@ -277,8 +277,24 @@ in
   # Session-plane services (PipeWire, WirePlumber, D-Bus) already have NixOS
   # drop-ins in /etc/systemd/user/*.service.d; merging serviceConfig here adds
   # priority + MemoryMin cleanly without touching upstream Environment=.
-  systemd.user.services.pipewire.serviceConfig = sessionPriorityCfg "64M" "128M";
-  systemd.user.services.pipewire-pulse.serviceConfig = sessionPriorityCfg "64M" "128M";
-  systemd.user.services.wireplumber.serviceConfig = sessionPriorityCfg "64M" "128M";
+  #
+  # Never restart PipeWire/WirePlumber mid-session on nixos-rebuild switch:
+  # every drop-in embeds /nix/store PATH hashes, so any unrelated update would
+  # otherwise close live sockets under Zoom (triggering Zoom's unrecoverable
+  # rec_webrtc <-> Qt main-thread PulseAudio deadlock), OBS, KWin, Plasma, and
+  # Voxtype, and hit the PipeWire-restart RTKit/portal bug in AGENTS.md.
+  # Restart them explicitly outside meetings when upgrading PipeWire.
+  systemd.user.services.pipewire = {
+    restartIfChanged = false;
+    serviceConfig = sessionPriorityCfg "64M" "128M";
+  };
+  systemd.user.services.pipewire-pulse = {
+    restartIfChanged = false;
+    serviceConfig = sessionPriorityCfg "64M" "128M";
+  };
+  systemd.user.services.wireplumber = {
+    restartIfChanged = false;
+    serviceConfig = sessionPriorityCfg "64M" "128M";
+  };
   systemd.user.services.dbus-broker.serviceConfig = sessionPriorityCfg "64M" "128M";
 }

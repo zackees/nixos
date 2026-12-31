@@ -30,12 +30,14 @@ CONF enablehardwareaccforvideoreceive true'
 
 # A Zoom already running takes the request itself (single instance), so
 # the guard and zoomus.conf are left alone: Zoom rewrites that file on exit,
-# and the guard must never disturb a live meeting. First verify the existing
-# process is not wedged in a main-thread mutex deadlock or orphaned from a
-# restarted pipewire-pulse.service (which deadlocks rec_webrtc on the next
-# audio open and freezes Zoom silently on launch); if it is, `check-live
-# --recover` terminates the wedged unit cleanly and exits 1 so this launch
-# starts a fresh instance with `"$@"`. The env and the unit are still applied.
+# and the guard must never disturb a live meeting. Only on explicit launch,
+# run a <2 ms pure-bash fast-path: skip uv/zoom-guard completely unless Zoom's
+# main thread is currently in SYS_futex (202) OR pipewire-pulse started
+# strictly after Zoom. If that fast-path trips and read-only `check-live`
+# confirms an idle (non-meeting) deadlock or PipeWire-orphaned state, ask the
+# user via zenity (defaulting to Keep Running on cancel/timeout) before
+# restarting. Never silently kills Zoom. The env and the unit are still
+# applied.
 # A running Zoom is often one that is exiting, and then this launch becomes
 # the real instance; before 2026-11-16 that branch exec'd the bare binary, and
 # a meeting link started Zoom inside xdg-desktop-portal.service with no
@@ -44,10 +46,34 @@ CONF enablehardwareaccforvideoreceive true'
 running=
 zpid=$(@pgrep@ -o -u "$(id -u)" -x zoom 2>/dev/null) || zpid=
 if [ -n "$zpid" ]; then
-  rc=0
-  @timeout@ 15 @guard@ check-live --recover "$zpid" >/dev/null || rc=$?
-  if [ "$rc" -ne 1 ]; then
-    # 0 = healthy; anything other than 1 = timeout/error (fail open).
+  suspect=
+  if read -r sc _ < "/proc/$zpid/syscall" 2>/dev/null && [ "$sc" = "202" ]; then
+    suspect=1
+  elif pwpid=$(@pgrep@ -o -u "$(id -u)" -x pipewire-pulse 2>/dev/null) && [ -n "$pwpid" ]; then
+    if read -r zstat < "/proc/$zpid/stat" 2>/dev/null && read -r pwstat < "/proc/$pwpid/stat" 2>/dev/null; then
+      zrest="${zstat##*) }"
+      pwrest="${pwstat##*) }"
+      read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ zstart _ <<<"$zrest"
+      read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ pwstart _ <<<"$pwrest"
+      if [ -n "$zstart" ] && [ -n "$pwstart" ] && [ "$pwstart" -gt "$zstart" ] 2>/dev/null; then
+        suspect=1
+      fi
+    fi
+  fi
+  if [ -n "$suspect" ]; then
+    rc=0
+    why=$(@timeout@ 12 @guard@ check-live "$zpid" 2>/dev/null) || rc=$?
+    if [ "$rc" -eq 1 ]; then
+      msg="Zoom appears frozen or disconnected from PipeWire ($why).\n\nRestart Zoom cleanly and continue this launch?"
+      if @zenity@ --question --title="Zoom" --text="$msg" \
+          --ok-label="Restart Zoom" --cancel-label="Keep Running" \
+          --default-cancel --timeout=15 2>/dev/null; then
+        @timeout@ 15 @guard@ recover "$zpid" "$why" >/dev/null 2>&1 || true
+        zpid=
+      fi
+    fi
+  fi
+  if [ -n "$zpid" ]; then
     running=1
     profile=$default
   fi

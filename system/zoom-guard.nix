@@ -21,6 +21,8 @@ let
 in
 pkgs.writeShellScriptBin "zoom-guard" ''
     # tests: ${tested}
+    # Isolate UV_CACHE_DIR so long-lived `zoom-guard watch` never pins ~/.cache/uv/.lock (#77).
+    export UV_CACHE_DIR="''${UV_CACHE_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/zoom-guard/uv-cache}"
     exec ${pkgs.uv}/bin/uv run --quiet --python-preference only-managed \
       --script ${src}/zoom_guard.py "$@"
 ''

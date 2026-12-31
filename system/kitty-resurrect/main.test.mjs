@@ -19,12 +19,14 @@ function signal() {
     return s;
 }
 
-function harness() {
-    const desktops = [{ id: "d1" }, { id: "d2" }];
+function harness(customPlacement) {
+    const desktops = [{ id: "d1", name: "Main" }, { id: "d2", name: "Clud" }];
     const mkOutputs = () => [{ name: "DP-1", geometry: { x: 0, y: 0, width: 2560, height: 1440 } }];
     const managed = [];
     const warnings = [];
     const dbus = [];
+    const dbusPayloads = [];
+    const createdDesktops = [];
     const ws = {
         screens: mkOutputs(),
         desktops,
@@ -36,6 +38,12 @@ function harness() {
         windowRemoved: signal(),
         windowActivated: signal(),
         windowList() { return this.windows.slice(); },
+        createDesktop(pos, name) {
+            const d = { id: `created-${desktops.length + 1}`, name };
+            desktops.splice(pos, 0, d);
+            createdDesktops.push(d);
+            return d;
+        },
         checkOutput(o, fn) {
             if (!this.screens.includes(o))
                 throw new TypeError(`Passing incompatible arguments to C++ function (${fn})`);
@@ -60,21 +68,24 @@ function harness() {
         desktopsChanged: signal(), minimizedChanged: signal(), tileChanged: signal(),
         captionChanged: signal(),
     };
-    const placement = { output: "DP-1", desktops: ["d2"], tile: [1],
-                        x: 5, y: 5, width: 100, height: 100, minimized: false };
+    const placement = customPlacement !== undefined
+        ? customPlacement
+        : { output: "DP-1", desktops: ["d2"], tile: [1],
+            x: 5, y: 5, width: 100, height: 100, minimized: false };
     const ctx = {
         workspace: ws,
         console: { log() {}, warn: (...a) => warnings.push(a.join(" ")) },
         print: (...a) => warnings.push(a.join(" ")),
         callDBus(...a) {
             dbus.push(a[3]);
+            dbusPayloads.push(a);
             const cb = a[a.length - 1];
             if (a[3] === "Claim" && typeof cb === "function") cb(JSON.stringify(placement));
         },
         JSON,
     };
     vm.createContext(ctx);
-    return { ws, kitty, ctx, managed, warnings, dbus, desktops, mkOutputs };
+    return { ws, kitty, ctx, managed, warnings, dbus, dbusPayloads, desktops, createdDesktops, mkOutputs };
 }
 
 test("pending tile survives an output reconfiguration (main.js:85 TypeError)", () => {
@@ -139,4 +150,69 @@ test("a workspace that throws everywhere cannot push an exception into KWin", ()
 test("startup without screensChanged (older KWin) does not throw", () => {
     const h = harness();
     assert.doesNotThrow(() => vm.runInContext(SRC, h.ctx));
+});
+
+test("pendingTiles is declared before its first reference in source (#105)", () => {
+    const decl = SRC.indexOf("const pendingTiles");
+    const use = SRC.indexOf("pendingTiles.set");
+    assert.ok(decl >= 0 && use >= 0, "pendingTiles must exist");
+    assert.ok(decl < use, `const pendingTiles (${decl}) must precede pendingTiles.set (${use})`);
+});
+
+test("desktop-only placement works without p.output (#103)", () => {
+    const h = harness({ desktops: ["d2"] });
+    vm.runInContext(SRC, h.ctx);
+    h.ws.windows.push(h.kitty);
+    h.ws.windowAdded(h.kitty);
+    assert.deepEqual(Array.from(h.kitty.desktops, d => d.id), ["d2"]);
+});
+
+test("stale desktop UUID falls back to desktopNames case-insensitively (#104)", () => {
+    const h = harness({ desktops: ["stale-uuid"], desktopNames: ["clud"] });
+    vm.runInContext(SRC, h.ctx);
+    h.ws.windows.push(h.kitty);
+    h.ws.windowAdded(h.kitty);
+    assert.deepEqual(Array.from(h.kitty.desktops, d => d.id), ["d2"]);
+});
+
+test("unmatched createDesktopName creates a dedicated virtual desktop and places window there (#104)", () => {
+    const h = harness({ createDesktopName: "brand-new-repo" });
+    vm.runInContext(SRC, h.ctx);
+    h.ws.windows.push(h.kitty);
+    h.ws.windowAdded(h.kitty);
+    assert.equal(h.createdDesktops.length, 1);
+    assert.equal(h.createdDesktops[0].name, "brand-new-repo");
+    assert.deepEqual(Array.from(h.kitty.desktops, d => d.name), ["brand-new-repo"]);
+});
+
+test("describe reports desktopNames alongside desktop IDs (#104)", () => {
+    const h = harness();
+    vm.runInContext(SRC, h.ctx);
+    h.ws.windows.push(h.kitty);
+    h.ws.windowAdded(h.kitty);
+    const updateCalls = h.dbusPayloads.filter(a => a[3] === "Update");
+    assert.ok(updateCalls.length >= 1);
+    const lastPayload = JSON.parse(updateCalls[updateCalls.length - 1][4]);
+    assert.deepEqual(lastPayload[0].desktopNames, ["Clud"]);
+});
+
+test("background restore restores prior activeWindow instead of leaving restored window focused (#104)", () => {
+    const h = harness({ output: "DP-1", desktops: ["d2"] });
+    const other = {
+        normalWindow: true, transient: false, resourceClass: "brave",
+        internalId: "{other}", pid: 99, caption: "Browser",
+        output: h.ws.screens[0], desktops: [h.desktops[0]], minimized: false,
+        onAllDesktops: false, activities: [],
+    };
+    h.ws.windows.push(other);
+    h.ws.activeWindow = other;
+    vm.runInContext(SRC, h.ctx);
+    h.ws.windowActivated(other);
+    // Restored kitty spawns on d1 and temporarily takes focus before Claim places it on d2.
+    h.ws.windows.push(h.kitty);
+    h.ws.activeWindow = h.kitty;
+    h.ws.windowActivated(h.kitty);
+    h.ws.windowAdded(h.kitty);
+    assert.deepEqual(Array.from(h.kitty.desktops, d => d.id), ["d2"]);
+    assert.equal(h.ws.activeWindow, other, "focus must return to visible prior window");
 });

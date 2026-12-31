@@ -170,13 +170,26 @@ def test_parse_syscall_and_mutex_futex_wait():
 
 
 def test_diagnose_main_thread_deadlock():
-    # Stuck on the same mutex address with zero context switch progress -> deadlocked.
+    dead_ml = [
+        g.parse_syscall("219 0x79bc9600b260 0x1 0xffffffffffffffff"),
+        g.parse_syscall("219 0x79bc86c0b260 0x1 0xffffffffffffffff"),
+    ]
     samples = [
         (0x79bc86c0c2a8, 183601),
         (0x79bc86c0c2a8, 183601),
         (0x79bc86c0c2a8, 183601),
     ]
-    assert g.diagnose_live_zoom(samples) == "main-thread-deadlock"
+    # Stuck on same mutex with zero context-switch progress AND PA corroboration -> deadlocked.
+    assert g.diagnose_live_zoom(
+        samples,
+        zoom_start_us=710_000_000,
+        pw_pulse_start_us=2_287_988_553,
+        threaded_ml_syscalls=dead_ml,
+    ) == "main-thread-deadlock"
+
+    # Uncorroborated futex wait (no PA restart and no disconnected threaded-ml)
+    # must NOT false-trigger under heavy build load.
+    assert g.diagnose_live_zoom(samples) is None
 
     # Context switches advancing -> still making progress, not deadlocked.
     progressing = [
@@ -184,17 +197,26 @@ def test_diagnose_main_thread_deadlock():
         (0x79bc86c0c2a8, 183605),
         (0x79bc86c0c2a8, 183610),
     ]
-    assert g.diagnose_live_zoom(progressing) is None
+    assert g.diagnose_live_zoom(
+        progressing,
+        threaded_ml_syscalls=dead_ml,
+    ) is None
 
     # Different mutex addresses -> not wedged on a single lock.
     different_locks = [
         (0x79bc86c0c2a8, 183601),
         (0x79bc86c0c999, 183601),
     ]
-    assert g.diagnose_live_zoom(different_locks) is None
+    assert g.diagnose_live_zoom(
+        different_locks,
+        threaded_ml_syscalls=dead_ml,
+    ) is None
 
     # Single sample alone must never declare deadlock.
-    assert g.diagnose_live_zoom([(0x79bc86c0c2a8, 183601)]) is None
+    assert g.diagnose_live_zoom(
+        [(0x79bc86c0c2a8, 183601)],
+        threaded_ml_syscalls=dead_ml,
+    ) is None
 
 
 def test_diagnose_pulseaudio_orphaned():
@@ -251,7 +273,47 @@ def test_launcher_checks_live_zoom_before_forwarding():
     launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zoom-launch.sh")
     with open(launcher) as f:
         text = f.read()
-    assert "check-live --recover" in text, "zoom-launch.sh must recover deadlocked/orphaned Zoom"
+    assert "--recover" not in text, "zoom-launch.sh must never silently auto-kill Zoom"
+    assert "check-live" in text
+    assert "--default-cancel" in text, "zenity prompt must default to keeping Zoom running"
+    assert "@guard@ recover" in text
+
+
+def test_in_meeting_never_diagnosed_for_kill():
+    deadlocked_samples = [
+        (0x79bc86c0c2a8, 183601),
+        (0x79bc86c0c2a8, 183601),
+        (0x79bc86c0c2a8, 183601),
+    ]
+    dead_ml = [
+        g.parse_syscall("219 0x79bc9600b260 0x1 0xffffffffffffffff"),
+        g.parse_syscall("219 0x79bc86c0b260 0x1 0xffffffffffffffff"),
+    ]
+    assert g.diagnose_live_zoom(
+        deadlocked_samples,
+        zoom_start_us=710_000_000,
+        pw_pulse_start_us=2_287_988_553,
+        threaded_ml_syscalls=dead_ml,
+        in_meeting=True,
+    ) is None
+
+
+def test_has_meeting_socket():
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+    udp_row = "  12: 8901A8C0:8961 3F0BC390:2261 01 00000000:00000000 00:00000000 00000000  1000        0 99001 2 0 0"
+    tcp_443 = "   1: 8901A8C0:83AE 4804E086:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 99002 1 0 0"
+    tcp_8801 = "   2: 8901A8C0:83AF 3F0BC390:2261 01 00000000:00000000 00:00000000 00000000  1000        0 99003 1 0 0"
+
+    assert g.has_meeting_socket({"99001"}, {"udp": f"{header}\n{udp_row}\n"}) is True
+    assert g.has_meeting_socket({"99002"}, {"tcp": f"{header}\n{tcp_443}\n"}) is False
+    assert g.has_meeting_socket({"99003"}, {"tcp": f"{header}\n{tcp_8801}\n"}) is True
+    assert g.has_meeting_socket({"99999"}, {"udp": f"{header}\n{udp_row}\n"}) is False
+
+
+def test_watch_never_kills_zoom_in_background():
+    import inspect
+    src = inspect.getsource(g.cmd_watch)
+    assert "recover_zoom" not in src, "cmd_watch must never kill Zoom in the background"
 
 
 if __name__ == "__main__":
