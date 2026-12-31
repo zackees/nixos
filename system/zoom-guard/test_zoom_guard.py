@@ -310,6 +310,29 @@ def test_has_meeting_socket():
     assert g.has_meeting_socket({"99999"}, {"udp": f"{header}\n{udp_row}\n"}) is False
 
 
+def test_meeting_seen_past_a_sandboxed_webview_in_its_own_netns():
+    # nixos#108: only the last process's netns was read, and Zoom's webview
+    # renderers run in an empty one, so a live call looked idle.
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+    udp_row = "  12: 8901A8C0:8961 3F0BC390:2261 01 00000000:00000000 00:00000000 00000000  1000        0 99001 2 0 0"
+    links = {
+        "/proc/6054/fd/3": "socket:[99001]", "/proc/6054/ns/net": "net:[1]",
+        "/proc/9000/fd/3": "socket:[99500]", "/proc/9000/ns/net": "net:[2]",
+    }
+    real = (g.zoom_cgroup_pids, g.os.listdir, g.os.readlink, g.read_text)
+    try:
+        g.os.listdir = lambda path: ["3"]
+        g.os.readlink = lambda path: links[path]
+        for order in ([6054, 9000], [9000, 6054]):
+            g.zoom_cgroup_pids = lambda pid, order=order: order
+            g.read_text = lambda path: f"{header}\n{udp_row}\n" if path == "/proc/6054/net/udp" else f"{header}\n"
+            assert g.is_zoom_in_meeting(6054) is True, order
+            g.read_text = lambda path: f"{header}\n"
+            assert g.is_zoom_in_meeting(6054) is False, order
+    finally:
+        g.zoom_cgroup_pids, g.os.listdir, g.os.readlink, g.read_text = real
+
+
 def test_watch_never_kills_zoom_in_background():
     import inspect
     src = inspect.getsource(g.cmd_watch)

@@ -416,18 +416,20 @@ def is_zoom_in_meeting(pid: int) -> bool:
 
     Scans every `/opt/zoom/*` process in the cgroup (matching priority-guard's
     zoom_in_meeting heuristic) and fails safe: if `/proc/<pid>/fd` cannot be
-    inspected, assumes a meeting may be in progress.
+    inspected, assumes a meeting may be in progress. Reads the socket tables
+    of every network namespace in use: webview renderers sit in an empty one,
+    and reading only the last process's hid live calls (#108).
     """
     inodes: set[str] = set()
-    netns_pid: int | None = None
+    netns_pids: dict[str, int] = {}
     for p in zoom_cgroup_pids(pid):
         try:
             fds = os.listdir(f"/proc/{p}/fd")
+            netns_pids.setdefault(os.readlink(f"/proc/{p}/ns/net"), p)
         except OSError:
             if p == pid:
                 return True
             continue
-        netns_pid = p
         for fd in fds:
             try:
                 target = os.readlink(f"/proc/{p}/fd/{fd}")
@@ -437,14 +439,13 @@ def is_zoom_in_meeting(pid: int) -> bool:
                 return True
             if target.startswith("socket:["):
                 inodes.add(target[8:-1])
-    if not inodes or netns_pid is None:
-        return False
-    net_tables: dict[str, str] = {}
-    for table in ("udp", "udp6", "tcp", "tcp6"):
-        text = read_text(f"/proc/{netns_pid}/net/{table}")
-        if text is not None:
-            net_tables[table] = text
-    return has_meeting_socket(inodes, net_tables)
+    return any(
+        has_meeting_socket(inodes, {
+            table: read_text(f"/proc/{p}/net/{table}") or ""
+            for table in ("udp", "udp6", "tcp", "tcp6")
+        })
+        for p in netns_pids.values()
+    )
 
 
 def check_live_pid(

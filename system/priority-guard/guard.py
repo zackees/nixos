@@ -208,33 +208,46 @@ MEETING_PORTS = {8801, 8802}  # Zoom's media ports, used over TCP when UDP is bl
 MEETING_LINGER = 60.0  # s; media sockets churn, so do not flap mid-call
 
 
-def zoom_in_meeting(uid: int, procs: dict[int, tuple[int, str, bool]]) -> bool:
+def zoom_in_meeting(uid: int, procs: dict[int, tuple[int, str, bool]],
+                    proc: str = "/proc") -> bool:
     """A Zoom process holds a media socket: any UDP, or TCP to 8801/8802.
 
     Not mere presence: Zoom sits in the tray for days (2026-11-29: up 2 days,
     no meeting), and demoting agents for all of that is what this replaced.
     An idle client holds no UDP socket at all.
+
+    /proc/<pid>/net shows only that process's network namespace, and Zoom's
+    webview renderers sit in an empty one, so read every namespace in use.
+    Reading just the last process's hid live calls (2026-12-31, #108).
     """
     inodes: set[str] = set()
-    netns_pid = None
+    netns_pids: dict[str, int] = {}  # one process to read each namespace through
     for pid, (_, _, mine) in procs.items():
         if not mine:
             continue
         try:
-            if not os.readlink(f"/proc/{pid}/exe").startswith("/opt/zoom/"):
+            if not os.readlink(f"{proc}/{pid}/exe").startswith("/opt/zoom/"):
                 continue
-            for fd in os.listdir(f"/proc/{pid}/fd"):
-                t = os.readlink(f"/proc/{pid}/fd/{fd}")
-                if t.startswith("socket:["):
-                    inodes.add(t[8:-1])
-            netns_pid = pid
+            netns_pids.setdefault(os.readlink(f"{proc}/{pid}/ns/net"), pid)
+            fds = os.listdir(f"{proc}/{pid}/fd")
         except OSError:
             continue
-    if not inodes or netns_pid is None:
-        return False
+        for fd in fds:
+            try:
+                t = os.readlink(f"{proc}/{pid}/fd/{fd}")
+            except OSError:
+                continue  # closed mid-scan
+            if t.startswith("socket:["):
+                inodes.add(t[8:-1])
+    return bool(inodes) and any(
+        media_socket_open(inodes, f"{proc}/{pid}/net") for pid in netns_pids.values())
+
+
+def media_socket_open(inodes: set[str], net_dir: str) -> bool:
+    """One of these sockets is a meeting's, per one namespace's socket tables."""
     for table in ("udp", "udp6", "tcp", "tcp6"):
         try:
-            with open(f"/proc/{netns_pid}/net/{table}") as f:  # io-ok: root daemon, not kitty
+            with open(f"{net_dir}/{table}") as f:  # io-ok: root daemon, not kitty
                 rows = f.read().splitlines()[1:]
         except OSError:
             continue
@@ -242,9 +255,7 @@ def zoom_in_meeting(uid: int, procs: dict[int, tuple[int, str, bool]]) -> bool:
             cols = row.split()
             if len(cols) < 10 or cols[9] not in inodes:
                 continue
-            if table.startswith("udp"):
-                return True
-            if int(cols[2].rsplit(":", 1)[1], 16) in MEETING_PORTS:
+            if table.startswith("udp") or int(cols[2].rsplit(":", 1)[1], 16) in MEETING_PORTS:
                 return True
     return False
 
