@@ -438,6 +438,26 @@ for kitty's Python 3.14. To load a changed
 `tab_bar.py` and send kitty SIGUSR1: kitty skips re-importing an unchanged
 `tab_bar.py`, so a bare SIGUSR1 leaves the old timers running.
 
+**`placement-<pid>.json` is where a terminal belongs, not where it was seen.**
+On 2026-12-31 one boot placed none of its 16 restored terminals; they piled up
+on one desktop, the pile was recorded, and every later boot restored the pile.
+So `pl.reconcile()` changes a window's place only when the user moved it or it
+already sits there. Anything else (lost claim, missing monitor, hotplug) is
+*held*: the record stands and the service keeps sending the window home
+(`held_windows` in `kitty-resurrect status`). `journal.json` carries a restore
+across a shutdown that interrupts it. To put open terminals back where a saved
+session had them: `kitty-resurrect arrange
+~/.local/state/kitty-resurrect/retired/kitty-<pid>.json`. Two causes worth
+remembering. KWin's `loadScript` returns the script *count* as the id, so after
+any unload `/Scripting/Script<id>.run()` can start a different script while
+`isScriptLoaded` says yes about yours: call `/Scripting start()` and have the
+script report in. And a connector name is not a monitor (the GPU swap made
+HDMI-A-1 into DP-4), nor is the EDID (both side monitors send the same one):
+`pl.match_output()` uses EDID, position and size together. A test rig that
+starts kitty with `--single-instance` needs its own `--instance-group`: the
+socket is keyed by user only, and a nested session opens its windows in the
+user's real kitty.
+
 **Every Plasma widget goes through `system/plasmoid.nix`.** QML is parsed
 only when plasmashell instantiates it -- for a popup, the first time it is
 opened -- so broken QML builds, switches and restarts cleanly and fails in

@@ -77,7 +77,7 @@ let
     node --test $src/main.test.mjs
     HOME=$TMPDIR python3 -B -m unittest discover -s $src -p 'test_*.py' -v
     mkdir -p $out/share/kitty-resurrect
-    cp $src/service.py $src/safeguards.py $src/watchdog.py $src/placement.py $src/kitty_snapshot.py $src/main.js \
+    cp $src/service.py $src/safeguards.py $src/watchdog.py $src/placement.py $src/journal.py $src/kitty_snapshot.py $src/main.js \
       $out/share/kitty-resurrect/
   '';
   kittyResurrectCli = pkgs.writeShellApplication {
@@ -86,6 +86,7 @@ let
     text = ''
       # kitty-resurrect            restore the newest session that died
       # kitty-resurrect FILE       restore a saved one, e.g. from retired/
+      # kitty-resurrect arrange FILE  move open windows to where FILE had them
       # kitty-resurrect disable    kill switch: stop all resurrect behaviour
       # kitty-resurrect enable     remove the kill switch
       # kitty-resurrect reset      close the circuit breaker, clear attempts
@@ -99,6 +100,7 @@ let
         disable) mkdir -p "$(dirname "$kill")"; touch "$kill"
                  echo "kitty-resurrect disabled (takes effect within 10 s): $kill" ;;
         enable)  rm -f "$kill"; echo "kitty-resurrect kill switch removed" ;;
+        arrange) call Arrange "$(realpath -e "$2")" ;;
         reset)   call Reset ;;
         status)  call Status ;;
         *)       call Restore "''${1:+$(realpath -e "$1")}" ;;

@@ -114,7 +114,17 @@ The unit also gets `StartLimitBurst=3` within `StartLimitIntervalSec=300` and
 `RestartSec=5`, so a crashing service stops after three tries instead of
 respawning forever.
 
+Since 2027-01 the service also moves windows outside a restore: a *held* window
+(see `pl.reconcile`) is sent home once the outputs have been stable for 10 s, at
+most 5 times until the outputs change again, and never while disabled. "Script
+loaded" now means the script has called in within the last 60 s, not that KWin
+lists it.
+
 ## 3. Tests
+
+- `system/kitty-resurrect/test_durability.py` runs the real service through
+  whole boots: lost claims, a missing or renamed monitor, a shutdown in the
+  middle of a restore.
 
 - `system/kitty-resurrect/test_safeguards.py` (stdlib `unittest`) has one test
   class per safeguard: cap and backoff, breaker (open, persisted, in-flight

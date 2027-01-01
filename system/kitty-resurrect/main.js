@@ -51,6 +51,25 @@ let previousActiveId = "";
 // warnings on script load (#105).
 const pendingTiles = new Map();
 
+// Moves the user made, per window: the service lets only those change where a
+// window belongs. Dragging to another screen always counts; dragging about on
+// the same one does not, or pulling a pile of misplaced windows apart would
+// make the pile permanent. Any other desktop or screen change counts unless this script just placed the window (the client acknowledges a
+// configure later, so for a while after) or the monitors just changed, when
+// KWin moves windows by itself.
+const QUIET_MS = 3000;
+const SETTLE_MS = 10000;
+const gestures = {};
+const quietUntil = {};
+let screensChangedAt = 0;
+let screensSignature = "";
+
+function gesture(w, certain) {
+    const id = String(w.internalId);
+    if (!certain && Date.now() < (quietUntil[id] || 0)) return;
+    gestures[id] = (gestures[id] || 0) + 1;
+}
+
 // Creation order of the windows mapped while this script runs. kitty numbers
 // its OS windows in creation order too, which lets the service pair them
 // exactly even when every title is the same. Windows that predate the
@@ -91,12 +110,16 @@ function describe(w) {
         minimized: w.minimized, active: workspace.activeWindow === w,
         seq: order[String(w.internalId)] ?? -1,
         tile: tilePath(w),
+        gestures: gestures[String(w.internalId)] || 0,
     };
 }
 
 // Only settled states: a drag reports once at the end, not per frame.
 // `gone` is a window being removed, which may still be in the list.
 function push(gone) {
+    // A hotplug moves windows before screensChanged fires; the service has to
+    // hear about the screens first to know those moves were nobody's choice.
+    noteScreens();
     const live = workspace.windowList().filter(w => isKitty(w) && w !== gone);
     callDBus(NAME, PATH, NAME, "Update", JSON.stringify(live.map(describe)));
 }
@@ -158,6 +181,7 @@ function restorePriorFocus(w, priorId) {
 }
 
 function place(w, p, priorFocusId) {
+    quietUntil[String(w.internalId)] = Date.now() + QUIET_MS;
     const output = outputByName(p.output);
     const targetOutput = output || liveOutput(w.output);
     const desktops = resolveDesktops(p);
@@ -173,7 +197,10 @@ function place(w, p, priorFocusId) {
     if (output && typeof p.x === "number" && typeof p.y === "number" &&
         typeof p.width === "number" && typeof p.height === "number") {
         const s = output.geometry;
-        if (p.x >= s.x && p.y >= s.y && p.x < s.x + s.width && p.y < s.y + s.height)
+        // Hanging off an edge is fine, as long as enough of the title bar stays
+        // on the screen to grab.
+        const shown = Math.min(p.x + p.width, s.x + s.width) - Math.max(p.x, s.x);
+        if (shown >= Math.min(100, p.width) && p.y >= s.y && p.y < s.y + s.height)
             w.frameGeometry = {x: p.x, y: p.y, width: p.width, height: p.height};
     }
     // Last: managing a tile sets the geometry itself. It only takes on the
@@ -201,8 +228,14 @@ function applyPendingTiles() {
 workspace.currentDesktopChanged.connect(guard("currentDesktopChanged", applyPendingTiles));
 
 function watch(w) {
-    for (const signal of [w.interactiveMoveResizeFinished, w.outputChanged,
-                          w.desktopsChanged, w.minimizedChanged, w.tileChanged])
+    w.interactiveMoveResizeFinished.connect(guard("moved", function () { push(); }));
+    w.desktopsChanged.connect(guard("desktopsChanged", function () { gesture(w, false); push(); }));
+    w.outputChanged.connect(guard("outputChanged", function () {
+        noteScreens();
+        if (w.move || Date.now() - screensChangedAt > SETTLE_MS) gesture(w, Boolean(w.move));
+        push();
+    }));
+    for (const signal of [w.minimizedChanged, w.tileChanged])
         signal.connect(guard("window signal", function () { push(); }));
 }
 
@@ -220,6 +253,7 @@ function claim(w) {
     if (!tag.startsWith(TAG) || claimed.has(tag)) return;
     claimed.add(tag);
     const id = String(w.internalId);
+    quietUntil[id] = Date.now() + QUIET_MS;
     const priorFocus = activeId === id ? previousActiveId : activeId;
     callDBus(NAME, PATH, NAME, "Claim", id, tag, guard("Claim reply", function (placement) {
         const p = placement ? JSON.parse(placement) : null;
@@ -255,7 +289,7 @@ workspace.windowAdded.connect(guard("windowAdded", function (w) {
 workspace.windowRemoved.connect(guard("windowRemoved", function (w) {
     if (!isKitty(w)) return;
     push(w);
-    delete order[String(w.internalId)];
+    for (const table of [order, gestures, quietUntil]) delete table[String(w.internalId)];
 }));
 workspace.windowActivated.connect(guard("windowActivated", function (w) {
     const id = w ? String(w.internalId) : "";
@@ -269,14 +303,43 @@ guard("startup", push)();
 
 // The service restores only while the outputs look healthy and settled
 // (safeguards.outputs_unhealthy); this is what it judges them by.
+function screensNow() {
+    return JSON.stringify(workspace.screens.map(s => ({
+        name: String(s.name),
+        make: String(s.manufacturer || ""), model: String(s.model || ""), serial: String(s.serialNumber || ""),
+        x: s.geometry.x, y: s.geometry.y, width: s.geometry.width, height: s.geometry.height,
+    })));
+}
 function reportOutputs() {
-    const outs = workspace.screens.map(s => ({
-        name: String(s.name), width: s.geometry.width, height: s.geometry.height,
-    }));
-    callDBus(NAME, PATH, NAME, "Outputs", JSON.stringify(outs));
+    const now = screensNow();
+    // The first report is this script starting, not a hotplug.
+    if (screensSignature && now !== screensSignature) screensChangedAt = Date.now();
+    screensSignature = now;
+    callDBus(NAME, PATH, NAME, "Outputs", now);
+}
+function noteScreens() {
+    if (screensNow() !== screensSignature) reportOutputs();
 }
 guard("startup", function () {
     if (workspace.screensChanged)
         workspace.screensChanged.connect(guard("screensChanged", reportOutputs));
     reportOutputs();
 })();
+
+// Nothing can call into a KWin script, so it asks: the service answers when it
+// has windows to put back (a restore KWin missed, a monitor that returned), or
+// with an empty list every few seconds. Being asked at all is also how the
+// service knows this script runs, which KWin's isScriptLoaded does not say.
+function pollOrders() {
+    callDBus(NAME, PATH, NAME, "Orders", guard("Orders reply", function (reply) {
+        try {
+            for (const o of JSON.parse(reply || "[]")) {
+                const w = workspace.windowList().find(x => String(x.internalId) === o.id);
+                if (isKitty(w) && hasPlacement(o.place)) guard("order", place)(w, o.place, activeId);
+            }
+        } finally {
+            pollOrders();
+        }
+    }));
+}
+guard("startup", pollOrders)();

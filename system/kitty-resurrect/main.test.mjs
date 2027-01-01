@@ -216,3 +216,63 @@ test("background restore restores prior activeWindow instead of leaving restored
     assert.deepEqual(Array.from(h.kitty.desktops, d => d.id), ["d2"]);
     assert.equal(h.ws.activeWindow, other, "focus must return to visible prior window");
 });
+
+const updates = h => h.dbusPayloads.filter(a => a[3] === "Update").map(a => JSON.parse(a[4]));
+const gesturesOf = h => updates(h).at(-1)[0].gestures;
+
+test("only the user's own moves count as gestures", () => {
+    const h = harness();
+    let now = 1e6;
+    h.ctx.Date = { now: () => now };
+    vm.runInContext(SRC, h.ctx);
+    h.ws.windows.push(h.kitty);
+    h.ws.windowAdded(h.kitty);
+    h.kitty.desktopsChanged();          // our own placement, acknowledged late
+    h.kitty.outputChanged();
+    h.kitty.interactiveMoveResizeFinished();   // pulled aside on the same screen
+    assert.equal(gesturesOf(h), 0);
+    now += 60000;
+    h.ws.screens = [{ name: "DP-9", geometry: { x: 0, y: 0, width: 800, height: 600 } }];
+    h.kitty.outputChanged();            // hotplug: moved before screensChanged
+    assert.equal(gesturesOf(h), 0);
+    now += 60000;
+    h.kitty.desktopsChanged();          // sent to another desktop
+    assert.equal(gesturesOf(h), 1);
+    h.kitty.outputChanged();            // sent to another screen
+    assert.equal(gesturesOf(h), 2);
+});
+
+test("screens reach the service before the moves a hotplug caused", () => {
+    const h = harness();
+    vm.runInContext(SRC, h.ctx);
+    h.ws.windows.push(h.kitty);
+    h.ws.windowAdded(h.kitty);
+    h.dbus.length = 0;
+    h.ws.screens = [{ name: "DP-9", geometry: { x: 0, y: 0, width: 800, height: 600 } }];
+    h.kitty.outputChanged();
+    assert.ok(h.dbus.indexOf("Outputs") >= 0 && h.dbus.indexOf("Outputs") < h.dbus.indexOf("Update"), h.dbus.join());
+});
+
+test("orders place the named window and the script asks again", () => {
+    const h = harness({});
+    vm.runInContext(SRC, h.ctx);
+    h.ws.windows.push(h.kitty);
+    h.ws.windowAdded(h.kitty);
+    const polls = () => h.dbusPayloads.filter(a => a[3] === "Orders");
+    assert.equal(polls().length, 1);
+    polls()[0].at(-1)(JSON.stringify([{ id: "{w1}", place: { desktops: ["d2"] } }, { id: "gone", place: { desktops: ["d2"] } }]));
+    assert.deepEqual(Array.from(h.kitty.desktops, d => d.id), ["d2"]);
+    assert.equal(polls().length, 2);
+    polls()[1].at(-1)("not json");
+    assert.equal(polls().length, 3, "a bad answer must not end the polling");
+});
+
+test("a window hanging off its screen's edge keeps its rectangle, one in the void does not", () => {
+    for (const [x, kept] of [[-400, true], [-780, false], [2500, false], [2400, true]]) {
+        const h = harness({ output: "DP-1", desktops: ["d1"], x, y: 50, width: 800, height: 600 });
+        vm.runInContext(SRC, h.ctx);
+        h.ws.windows.push(h.kitty);
+        h.ws.windowAdded(h.kitty);
+        assert.equal(h.kitty.frameGeometry.x === x, kept, `x=${x}`);
+    }
+});

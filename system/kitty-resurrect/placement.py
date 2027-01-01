@@ -12,6 +12,8 @@ from pathlib import Path
 
 UNSERIALIZE = "kitty-unserialize-data="
 TOKEN_VAR_RE = re.compile(r"--var=clud_resurrect=([^\s'\"]+)")
+# The restore tag, while it is still the title and after kitty released it.
+TAG_VAR_RE = re.compile(r"--var=kitty_resurrect(?:ed)?=([^\s'\"]+)")
 TOKEN_FLAG_RE = re.compile(r"--resurrect-token(?:=|\s+)([^\s'\"]+)")
 HOME = os.path.expanduser("~")
 
@@ -146,6 +148,115 @@ def has_placement_target(place):
     )
 
 
+# ── which monitor a saved place means now ──
+#
+# A connector name is not a monitor: moving the card or the cable turns
+# HDMI-A-1 into DP-4, and the two side monitors here have identical EDIDs, so
+# the EDID alone is not one either. A place therefore carries the screen it was
+# recorded on (EDID identity and rectangle) and is matched on all of it.
+
+def _ident(screen):
+    return tuple(str(screen.get(k) or "") for k in ("make", "model", "serial"))
+
+
+def _near(a, b, keys):
+    return all(a.get(k) is not None and b.get(k) is not None and abs(a[k] - b[k]) <= 2
+               for k in keys)
+
+
+def match_output(place, outputs):
+    """The live output `place` belongs on, or None while it is not connected."""
+    name = (place or {}).get("output")
+    if not name:
+        return None
+    outputs = outputs or []
+    named = next((o for o in outputs if o.get("name") == name), None)
+    want = place.get("screen")
+    if not isinstance(want, dict):
+        return named   # saved before screens were recorded
+    size, rect = ("width", "height"), ("x", "y", "width", "height")
+    if not any(_ident(want)):
+        return named or next((o for o in outputs if _near(o, want, rect)), None)
+    twins = [o for o in outputs if _ident(o) == _ident(want)]
+    for group in ([o for o in twins if _near(o, want, rect)],
+                  [o for o in twins if o.get("name") == name],
+                  [o for o in twins if _near(o, want, size)],
+                  twins,
+                  # Another monitor standing exactly where that one stood.
+                  [o for o in outputs if _near(o, want, rect)]):
+        if len(group) == 1:
+            return group[0]
+    # The port may now carry a different monitor: say "not here" rather than
+    # guess, and the place is kept until the right one returns. Only a port
+    # whose monitor reports no EDID gets the benefit of the doubt.
+    return named if named and not any(_ident(named)) else None
+
+
+def live_desktops(place, existing):
+    """Ids of the desktops `place` names that exist, by id and then by name."""
+    ids = {d["id"] for d in existing or []}
+    found = [d for d in (place or {}).get("desktops") or [] if d in ids]
+    if found:
+        return found
+    names = [str(n).strip().lower() for n in (place or {}).get("desktopNames") or [] if n]
+    return [d["id"] for d in existing or [] if str(d.get("name") or "").strip().lower() in names]
+
+
+def for_outputs(place, outputs):
+    """`place` as KWin should apply it on today's monitors.
+
+    With its monitor missing only the desktop is left: the right desktop on
+    the wrong screen beats everything piled on the first one.
+    """
+    if not place:
+        return place
+    out = {k: v for k, v in place.items() if k != "screen"}
+    if not place.get("output"):
+        return out
+    target = match_output(place, outputs)
+    if target is None:
+        for k in ("output", "x", "y", "width", "height", "tile"):
+            out.pop(k, None)
+        return out
+    out["output"] = target["name"]
+    screen = place.get("screen") or {}
+    for k in ("x", "y"):
+        if out.get(k) is not None and screen.get(k) is not None and target.get(k) is not None:
+            out[k] += target[k] - screen[k]
+    return out
+
+
+def in_place(intent, observed, outputs, existing_desktops):
+    """Is the window on the screen and desktop `intent` asks for, as far as
+    both exist right now?"""
+    target = match_output(intent, outputs)
+    if target is not None and observed.get("output") != target["name"]:
+        return False
+    want = live_desktops(intent, existing_desktops)
+    return not want or set(want) == set(observed.get("desktops") or [])
+
+
+def reconcile(intent, observed, outputs, existing_desktops, moved, settled, held):
+    """What to remember for a window: `(place, held)`.
+
+    Where a window *is* only becomes where it *belongs* when the user moved it
+    or when it already sat in its place. A failed restore, a missing monitor
+    and KWin reshuffling windows during a hotplug all put windows somewhere
+    nobody chose; recording that is how one bad boot (2026-12-31) turned into
+    every later boot restoring all terminals onto one desktop. Such a window
+    is `held`: its intent stands and the service keeps trying to honour it.
+    """
+    if moved or not has_placement_target(intent):
+        return observed, False
+    if not settled:
+        return intent, True
+    if intent.get("output") and match_output(intent, outputs) is None:
+        return intent, True
+    if in_place(intent, observed, outputs, existing_desktops):
+        return observed, False
+    return (intent, True) if held else (observed, False)
+
+
 def _match_existing_desktop(name, existing_desktops):
     if not name or not existing_desktops:
         return None
@@ -232,7 +343,7 @@ class DurablePlacementIndex:
         meta = extract_window_meta(window_entry)
         entry = {
             k: place.get(k)
-            for k in ("output", "desktops", "desktopNames", "x", "y", "width", "height", "minimized", "tile")
+            for k in ("output", "screen", "desktops", "desktopNames", "x", "y", "width", "height", "minimized", "tile")
             if place.get(k) is not None
         }
         entry["updated_at"] = now if now is not None else time.time()

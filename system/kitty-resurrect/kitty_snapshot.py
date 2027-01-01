@@ -230,6 +230,9 @@ def install():
                         if not tag:
                             continue
                         if tag in placed:
+                            # Kept under another name: it ties this OS window
+                            # to its saved place after the title lets go.
+                            w.user_vars["kitty_resurrected"] = tag
                             del w.user_vars["kitty_resurrect"]
                             set_os_window_title(os_id, "")
                         elif get_os_window_title(os_id) != tag:

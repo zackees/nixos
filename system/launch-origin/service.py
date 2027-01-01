@@ -73,8 +73,10 @@ def main():
                 "loadScript", "ss", (str(Path(sys.argv[1]).resolve()), PLUGIN))
             if script_id < 0:
                 raise RuntimeError("KWin refused to load launch-origin")
-            script = bus.get_object("org.kde.KWin", f"/Scripting/Script{script_id}")
-            dbus.Interface(script, "org.kde.kwin.Script").run()
+            # Not /Scripting/Script<id>.run(): KWin's id is its script count, so
+            # after an unload that path can belong to another script.
+            bus.call_blocking("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting",
+                              "start", "", ())
             print("Launch-origin KWin script loaded", flush=True)
         except (dbus.DBusException, RuntimeError) as error:
             print(f"Launch-origin waiting for KWin: {error}", file=sys.stderr, flush=True)

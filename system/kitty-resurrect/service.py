@@ -12,6 +12,11 @@ A kitty-<pid>.json whose process is gone is a session that died under the user
 the script and KDE Plasma/KWin finishes settling (#105). Closing every window
 deliberately is not: the service sees the kitty windows go away with KWin still
 up and retires the state instead.
+
+placement-<pid>.json is where each window *belongs*, not where it was last
+seen: pl.reconcile() lets only the user's own moves, or a window already in its
+place, change it. journal.json carries a restore across a shutdown that
+interrupts it.
 """
 import json
 import os
@@ -28,6 +33,7 @@ import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib, GLibUnix
 
+import journal as jn
 import placement as pl
 import safeguards as sg
 import watchdog as wd
@@ -43,6 +49,10 @@ KEEP_RETIRED = 10
 GUARD = STATE / "guard.json"   # attempts + breaker, see safeguards.py
 WATCHDOG = STATE / "watchdog.json"   # the black-screen watchdog's own ledger
 DURABLE_INDEX = "last-known-placements.json"
+SCRIPT_GRACE = 10       # s a freshly loaded KWin script gets to report in
+SCRIPT_SILENT = 60      # s without a poll after which it counts as not running
+ORDERS_HOLD = 15        # s an Orders poll is held; under D-Bus's 25 s timeout
+MAX_ORDERS = 5          # tries to put one window back before leaving it alone
 CLUD_BIN = Path.home() / ".local/bin/clud"
 
 
@@ -194,7 +204,13 @@ class Service(dbus.service.Object):
         self.name = dbus.service.BusName(NAME, bus=bus, do_not_queue=True)
         super().__init__(self.name, "/org/nixos/KittyResurrect")
         self.windows = []      # KWin's latest view of the kitty windows
-        self.mapping = {}      # KWin internalId -> (kitty pid, os window id)
+        # KWin internalId -> (kitty pid, os window id). Kept in the runtime dir
+        # so a service restart does not have to relearn it window by window;
+        # until then a move the user makes would go unrecorded.
+        self.pairs = RUNTIME / "kitty-resurrect-pairs.json"
+        self.mapping = {k: tuple(v) for k, v in read_json(self.pairs, {}).items()
+                        if kitty_alive(v[0])}
+        self.saved_pairs = dict(self.mapping)
         self.pending = {}      # restore tag -> placement, until KWin claims it
         self.placed = set()    # tags kitty may drop again
         self.claimed = 0
@@ -210,6 +226,19 @@ class Service(dbus.service.Object):
         self.last_restore_stats = None
         self.readiness_since = None
         self.readiness_reason = None
+        self.script_loaded_at = None   # when load_script last ran
+        self.script_seen = None        # when the script last called in
+        self.states = {}       # kitty pid -> ((mtime, size), snapshot, by id, by tag)
+        self.held = set()      # (pid, os id) not where they belong (yet)
+        self.gestures = {}     # KWin internalId -> user moves already accounted for
+        self.tag_window = {}   # restore tag -> KWin internalId
+        self.exact = set()     # internalIds paired by tag; never re-guessed
+        self.order_tries = {}  # (pid, os id) -> orders sent
+        self.orders = []
+        self.orders_reply = None
+        self.orders_timer = None
+        self.finish_restore = None
+        self.journal = jn.Journal(STATE / "journal.json")
         self.durable = pl.DurablePlacementIndex(STATE / DURABLE_INDEX)
         self.clud_synced_hints = {}   # token -> (desktop_id, desktop_name, output_name, os_window_id)
         self.clud_sync_pending = {}   # token -> hint dict waiting for debounced flush
@@ -240,6 +269,13 @@ class Service(dbus.service.Object):
 
     # ── KWin / Plasma readiness & health probes (#103, #105) ──
     def kwin_script_loaded(self):
+        """Loaded *and running*. KWin numbers scripts by how many there are, so
+        after an unload a new one can share its D-Bus path with another; run()
+        then reached that other script, and ours sat loaded but inert while
+        isScriptLoaded said yes (2026-12-31: no restored window was placed)."""
+        now = time.monotonic()
+        if self.script_seen is None or now - self.script_seen > SCRIPT_SILENT:
+            return False
         try:
             scripting = dbus.Interface(
                 self.bus.get_object("org.kde.KWin", "/Scripting"),
@@ -248,6 +284,17 @@ class Service(dbus.service.Object):
             return bool(scripting.isScriptLoaded(PLUGIN))
         except Exception:
             return False
+
+    def ensure_script(self):
+        """Load the KWin script unless the last load still may come up."""
+        now = time.monotonic()
+        if self.script_loaded_at is None or now - self.script_loaded_at >= SCRIPT_GRACE:
+            self.load_script()
+
+    def script_loading(self):
+        self.script_loaded_at = time.monotonic()
+        self.script_seen = None
+        self.gestures = {}   # the new script counts from zero
 
     def kwin_virtual_desktops(self):
         try:
@@ -385,11 +432,14 @@ class Service(dbus.service.Object):
     def rematch(self):
         if self.off():
             return True
-        if session_active() and not self.kwin_script_loaded():
-            log("kitty-resurrect: KWin script unloaded unexpectedly; reloading")
+        loading = self.script_loaded_at is not None and \
+            time.monotonic() - self.script_loaded_at < SCRIPT_GRACE
+        if not loading and session_active() and not self.kwin_script_loaded():
+            log("kitty-resurrect: KWin script unloaded or not running; reloading")
             self.load_script()
         self.match_titles()
         self.save_placements()
+        self.plan_orders()
         return True
 
     # ── KWin -> service ──
@@ -404,6 +454,8 @@ class Service(dbus.service.Object):
         self.windows = windows
         live = {w["id"] for w in windows}
         self.mapping = {k: v for k, v in self.mapping.items() if k in live}
+        self.gestures = {k: v for k, v in self.gestures.items() if k in live}
+        self.exact &= live
         for w in windows:
             if w.get("active"):
                 # kitty publishes its focused OS window every 0.5 s.
@@ -427,13 +479,17 @@ class Service(dbus.service.Object):
             return ""
         placement = self.pending.pop(tag)
         self.claimed += 1
-        return json.dumps(placement) if placement else "{}"
+        self.tag_window[tag] = str(window_id)
+        return json.dumps(pl.for_outputs(placement, self.outputs)) if placement else "{}"
 
     @dbus.service.method(NAME, in_signature="s", out_signature="")
     def Placed(self, tag):
         # kitty drops the tag and the title follows the shell again.
         self.placed.add(tag)
         self._write_unpin()
+        if self.restoring and not self.pending and self.finish_restore and \
+                set(self.tag_window) <= self.placed:
+            self.finish_restore()
 
     @dbus.service.method(NAME, in_signature="i", out_signature="",
                          async_callbacks=("reply", "error"))
@@ -446,6 +502,35 @@ class Service(dbus.service.Object):
         if outputs is not None and outputs != self.outputs:
             self.outputs = outputs
             self.outputs_changed = time.monotonic()
+            self.order_tries = {}   # a monitor came or went: worth trying again
+
+    @dbus.service.method(NAME, in_signature="", out_signature="s",
+                         async_callbacks=("reply", "error"))
+    def Orders(self, reply, error):
+        """The KWin script's standing question: any window to move?"""
+        self.script_seen = time.monotonic()
+        self.answer_orders([])   # a reloaded script's predecessor
+        self.orders_reply = reply
+        self.orders_timer = GLib.timeout_add_seconds(ORDERS_HOLD, self.orders_expired)
+        self.flush_orders()
+
+    def orders_expired(self):
+        self.orders_timer = None
+        self.answer_orders([])
+        return False
+
+    def answer_orders(self, orders):
+        reply, self.orders_reply = self.orders_reply, None
+        if self.orders_timer is not None:
+            GLib.source_remove(self.orders_timer)
+            self.orders_timer = None
+        if reply is not None:
+            reply(json.dumps(orders))
+
+    def flush_orders(self):
+        if self.orders and self.orders_reply is not None:
+            orders, self.orders = self.orders, []
+            self.answer_orders(orders)
 
     # ── kitty-resurrect CLI -> service ──
     @dbus.service.method(NAME, in_signature="s", out_signature="s")
@@ -460,12 +545,45 @@ class Service(dbus.service.Object):
         if why:
             return f"not now: {why}"
         if not self.kwin_script_loaded():
-            self.load_script()
+            self.ensure_script()
+            return "not now: the KWin script is not running; loading it, try again in a few seconds"
         target = Path(path) if path else self.newest_dead()
+        if not path and not target and self.journal.unfinished():
+            self.restore(None, retire_after=True)
+            return "restoring the windows an interrupted restore left out"
         if not target or not target.exists():
             return "nothing to restore"
         self.restore(target, retire_after=not path)
         return f"restoring {target}"
+
+    @dbus.service.method(NAME, in_signature="s", out_signature="s")
+    def Arrange(self, path):
+        """Put windows that are already open where the saved session FILE had
+        them, matched by clud resurrect token. Launches nothing."""
+        if self.off():
+            return f"disabled ({self.off_reason})"
+        target = Path(path)
+        places = self.saved_places(target)
+        if not places:
+            return f"no saved places next to {path}"
+        wanted = {}
+        for k in read_json(target, {}).get("windows", []):
+            place = places.get(str(k["id"]))
+            if pl.has_placement_target(place):
+                for tok in pl.extract_window_meta(k)["tokens"]:
+                    wanted[tok] = place
+        self.match_titles()
+        count = 0
+        for pid, os_id in self.mapping.values():
+            entry = self.kitty_state(pid)[1].get(os_id)
+            toks = pl.extract_window_meta(entry)["tokens"] if entry else []
+            place = next((wanted[t] for t in toks if t in wanted), None)
+            if place:
+                self.set_intent((pid, os_id), place)
+                count += 1
+        self.save_placements()
+        self.plan_orders()
+        return f"{count} open window(s) matched"
 
     @dbus.service.method(NAME, in_signature="", out_signature="s")
     def Reset(self):
@@ -491,6 +609,8 @@ class Service(dbus.service.Object):
             "script_loaded": self.kwin_script_loaded(),
             "virtual_desktops": len(desktops),
             "mapped_windows": len(self.mapping),
+            "held_windows": len(self.held),
+            "unfinished_restore": len(self.journal.pending),
             "kwin_windows": len(self.windows),
             "last_update_age_s": age,
             "placement_file_present": placement_present,
@@ -503,13 +623,69 @@ class Service(dbus.service.Object):
         }, indent=1)
 
     # ── pairing KWin windows with kitty OS windows ──
+    def kitty_state(self, pid):
+        """(windows, by id, by restore tag) of a kitty's snapshot, reparsed
+        only when the file changed: every KWin update asks."""
+        path = STATE / f"kitty-{pid}.json"
+        try:
+            st = path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return [], {}, {}
+        cached = self.states.get(pid)
+        if cached is None or cached[0] != stamp:
+            windows = read_json(path, {}).get("windows", [])
+            tags = {t: k["id"] for k in windows
+                    for t in pl.TAG_VAR_RE.findall(k.get("session") or "")}
+            cached = (stamp, windows, {k["id"]: k for k in windows}, tags)
+            self.states[pid] = cached
+        return cached[1:]
+
+    def set_intent(self, key, place):
+        pid, os_id = key
+        path = STATE / f"placement-{pid}.json"
+        write_json(path, {**read_json(path, {}), str(os_id): place})
+        self.held.add(key)
+        self.order_tries.pop(key, None)
+
+    def adopt_tags(self):
+        """Tie restored windows to their places by tag, claimed or not.
+
+        From the first snapshot that shows a restored window, its place is on
+        disk under its new id, before anything can record where it landed.
+        """
+        if not self.journal.intents:
+            return
+        seen = []
+        for pid in {w["pid"] for w in self.windows}:
+            _windows, _by_id, tags = self.kitty_state(pid)
+            if not tags:
+                continue
+            saved = read_json(STATE / f"placement-{pid}.json", {})
+            for tag, os_id in tags.items():
+                if tag not in self.journal.intents:
+                    continue
+                seen.append(tag)
+                window_id = self.tag_window.get(tag)
+                if window_id and window_id not in self.exact and \
+                        any(w["id"] == window_id for w in self.windows):
+                    self.mapping = {k: v for k, v in self.mapping.items() if v != (pid, os_id)}
+                    self.mapping[window_id] = (pid, os_id)
+                    self.exact.add(window_id)
+                place = self.journal.intents[tag]
+                if str(os_id) not in saved and pl.has_placement_target(place):
+                    self.set_intent((pid, os_id), place)
+        self.journal.seen(seen)
+
     def learn_focus(self, window_id, pid):
         active = next((w for w in self.windows if w.get("active")), None)
-        if active and active["id"] == window_id:
+        if active and active["id"] == window_id and window_id not in self.exact:
             try:
                 os_id = int((RUNTIME / f"kitty-resurrect-focus-{pid}").read_text())
             except (OSError, ValueError):
                 return False
+            if any(self.mapping.get(k) == (pid, os_id) for k in self.exact):
+                return False   # kitty's focus file was a moment behind
             # One OS window belongs to one KWin window at a time.
             self.mapping = {k: v for k, v in self.mapping.items() if v != (pid, os_id)}
             self.mapping[window_id] = (pid, os_id)
@@ -518,10 +694,10 @@ class Service(dbus.service.Object):
 
     def match_titles(self):
         """Fill gaps the focus pairing has not reached yet, where unambiguous."""
+        self.adopt_tags()
         for pid in {w["pid"] for w in self.windows}:
-            state = read_json(STATE / f"kitty-{pid}.json", {})
             taken = {v[1] for v in self.mapping.values() if v[0] == pid}
-            kitty = [k for k in state.get("windows", []) if k["id"] not in taken]
+            kitty = [k for k in self.kitty_state(pid)[0] if k["id"] not in taken]
             kwin = [w for w in self.windows if w["pid"] == pid and w["id"] not in self.mapping]
             if len(kitty) == len(kwin) and kwin:
                 # Both sides are the same set of open windows. The ones KWin
@@ -541,33 +717,102 @@ class Service(dbus.service.Object):
                 rivals = [o for o in kwin if o["caption"] == w["caption"]]
                 if len(same) == 1 and len(rivals) == 1:
                     self.mapping[w["id"]] = (pid, same[0]["id"])
+            # Same title: the one that is exactly where its record says.
+            taken = {v[1] for v in self.mapping.values() if v[0] == pid}
+            kitty = [k for k in kitty if k["id"] not in taken]
+            kwin = [w for w in kwin if w["id"] not in self.mapping]
+            if not kitty or not kwin:
+                continue
+            saved = read_json(STATE / f"placement-{pid}.json", {})
+            spot = lambda p: [p.get(k) for k in ("output", "desktops", "x", "y", "width", "height")]
+            for w in kwin:
+                here = [k for k in kitty if k["title"] == w["caption"]
+                        and spot(saved.get(str(k["id"]), {})) == spot(w)]
+                rivals = [o for o in kwin if o["caption"] == w["caption"] and spot(o) == spot(w)]
+                if len(here) == 1 and len(rivals) == 1:
+                    self.mapping[w["id"]] = (pid, here[0]["id"])
+
+    def settled(self):
+        return self.outputs is not None and \
+            time.monotonic() - self.outputs_changed >= sg.STABLE_FOR
+
+    def observed(self, w, desktop_names):
+        place = {k: w.get(k) for k in ("output", "desktops", "desktopNames", "x", "y",
+                                       "width", "height", "minimized", "tile")}
+        if not place.get("desktopNames") and place.get("desktops"):
+            place["desktopNames"] = [desktop_names.get(d, "") for d in place["desktops"]]
+        screen = next((o for o in self.outputs or [] if o.get("name") == w.get("output")), None)
+        if screen:
+            place["screen"] = {k: v for k, v in screen.items() if k != "name"}
+        return place
 
     def save_placements(self):
-        desktop_names_map = {d["id"]: d.get("name", "") for d in self.kwin_virtual_desktops()}
-        by_pid = {}
+        if self.mapping != self.saved_pairs:
+            write_json(self.pairs, self.mapping)
+            self.saved_pairs = dict(self.mapping)
+        desktops = self.kwin_virtual_desktops()
+        desktop_names_map = {d["id"]: d.get("name", "") for d in desktops}
+        settled = self.settled()
+        saved, by_pid = {}, {}
         for w in self.windows:
-            if w["id"] in self.mapping:
-                pid, os_id = self.mapping[w["id"]]
-                place = {k: w.get(k) for k in ("output", "desktops", "desktopNames", "x", "y", "width", "height", "minimized", "tile")}
-                if not place.get("desktopNames") and place.get("desktops"):
-                    place["desktopNames"] = [desktop_names_map.get(d, "") for d in place["desktops"]]
-                by_pid.setdefault(pid, {})[str(os_id)] = place
+            if w["id"] not in self.mapping:
+                continue
+            key = pid, os_id = self.mapping[w["id"]]
+            if pid not in saved:
+                saved[pid] = read_json(STATE / f"placement-{pid}.json", {})
+            intent = saved[pid].get(str(os_id))
+            if intent is None and os_id not in self.kitty_state(pid)[1]:
+                # Not in a snapshot yet, so it may be a restored window whose
+                # tag we have not seen: its first record must not be a guess.
+                continue
+            count = w.get("gestures", 0)
+            moved = count > self.gestures.get(w["id"], 0)
+            self.gestures[w["id"]] = count
+            place, held = pl.reconcile(intent, self.observed(w, desktop_names_map), self.outputs,
+                                       desktops, moved, settled, key in self.held)
+            (self.held.add if held else self.held.discard)(key)
+            if not held:
+                self.order_tries.pop(key, None)
+            by_pid.setdefault(pid, {})[str(os_id)] = place
         for pid, places in by_pid.items():
-            path = STATE / f"placement-{pid}.json"
-            old = read_json(path, {})
+            old = saved[pid]
             merged = {**old, **places}
             if merged != old:
-                write_json(path, merged)
-            state = read_json(STATE / f"kitty-{pid}.json", {})
-            wins = state.get("windows", [])
-            by_os_id = {str(k["id"]): k for k in wins}
+                write_json(STATE / f"placement-{pid}.json", merged)
+            wins, by_id, _tags = self.kitty_state(pid)
             for os_id_str, place in places.items():
-                if os_id_str in by_os_id:
-                    self.durable.record(by_os_id[os_id_str], place)
+                if int(os_id_str) in by_id:
+                    self.durable.record(by_id[int(os_id_str)], place)
             self.durable.save()
             updates = pl.build_clud_hint_updates(wins, places, desktop_names_map)
             if updates:
                 self._queue_clud_hint_sync(updates)
+
+    def plan_orders(self):
+        """Send held windows home, once the monitors have settled."""
+        # A held window may not be paired yet; only a dead kitty ends the wait.
+        live = {w["pid"] for w in self.windows}
+        self.held = {k for k in self.held if k[0] in live}
+        if not self.held or self.restoring or not self.settled():
+            return
+        desktops = self.kwin_virtual_desktops()
+        orders = []
+        for w in self.windows:
+            key = self.mapping.get(w["id"])
+            if key not in self.held:
+                continue
+            intent = read_json(STATE / f"placement-{key[0]}.json", {}).get(str(key[1]))
+            if not intent or pl.in_place(intent, w, self.outputs, desktops):
+                continue
+            tries = self.order_tries.get(key, 0)
+            if tries >= MAX_ORDERS:
+                continue
+            self.order_tries[key] = tries + 1
+            orders.append({"id": w["id"], "place": pl.for_outputs(intent, self.outputs)})
+        if orders:
+            log(f"kitty-resurrect: putting {len(orders)} window(s) back in place")
+            self.orders = orders
+            self.flush_orders()
 
     # ── deliberate close vs. crash ──
     def cancel_closed(self):
@@ -598,6 +843,14 @@ class Service(dbus.service.Object):
             retire(older)
         return dead[-1][1] if dead else None
 
+    def saved_places(self, target):
+        """The placement file that belongs to a kitty-<pid>.json, next to it."""
+        return read_json(target.with_name(target.name.replace("kitty-", "placement-", 1)), {})
+
+    def lost_restore(self):
+        """Did an earlier session go down before its restore was finished?"""
+        return bool(self.journal.unfinished()) and self.journal.session != self.ledger.session
+
     # ── guarded automatic restore ──
     def unhealthy(self):
         return sg.outputs_unhealthy(self.outputs, session_active(),
@@ -611,7 +864,7 @@ class Service(dbus.service.Object):
         """
         if self.off() or self.restoring or self.attempt_timer is not None:
             return False
-        if not self.newest_dead():
+        if not self.newest_dead() and not self.lost_restore():
             return False
         self.readiness_since = None
         self.readiness_reason = None
@@ -635,7 +888,7 @@ class Service(dbus.service.Object):
             log(sg.summary(d.attempt, sg.MAX_ATTEMPTS, "refused", d.reason, None))
             return False
         target = self.newest_dead()
-        if not target:
+        if not target and not self.lost_restore():
             return False
 
         # Wait until KDE Plasma, KWin virtual desktops, and our KWin script are
@@ -643,7 +896,7 @@ class Service(dbus.service.Object):
         why = self.kde_readiness_reason()
         if why:
             if why == "kwin-script-unloaded" and session_active():
-                self.load_script()
+                self.ensure_script()
             now_mono = time.monotonic()
             if self.readiness_since is None:
                 self.readiness_since = now_mono
@@ -666,7 +919,8 @@ class Service(dbus.service.Object):
         self.readiness_since = None
         self.readiness_reason = None
         self.ledger.start(time.time())
-        log(sg.summary(d.attempt, sg.MAX_ATTEMPTS, "started", target.name, None))
+        log(sg.summary(d.attempt, sg.MAX_ATTEMPTS, "started",
+                       target.name if target else "unfinished-restore", None))
         self.restore(target, retire_after=True, attempt=d.attempt)
         return False
 
@@ -679,11 +933,10 @@ class Service(dbus.service.Object):
                            "kwin-restarted", None))
 
     def restore(self, target, retire_after, attempt=None):
-        data = read_json(target, {})
+        data = read_json(target, {}) if target else {}
         pid = data.get("pid")
-        placement_path = STATE / f"placement-{pid}.json" if pid else None
-        has_placement_file = bool(placement_path and placement_path.exists())
-        places = read_json(placement_path, {}) if has_placement_file else {}
+        places = self.saved_places(target) if target else {}
+        has_placement_file = bool(places)
         if pid and not has_placement_file:
             log(f"kitty-resurrect: warning: placement-{pid}.json missing; using fallback placement sources")
 
@@ -691,10 +944,18 @@ class Service(dbus.service.Object):
         clud_hints = self.fetch_clud_hints()
 
         windows = sorted(data.get("windows", []), key=lambda k: k["id"])
+        work = [(k, places.get(str(k["id"])), 0) for k in windows]
         if retire_after:
+            # Windows an interrupted restore never got to, with their places.
+            lost = self.journal.unfinished()
+            if lost:
+                log(f"kitty-resurrect: adding {len(lost)} window(s) from an interrupted restore")
+                work += lost
+        if retire_after and target:
             retire(target)   # before launching: never restore the same state twice
         self.restoring = True
         self.pending, self.claimed = {}, 0
+        self.tag_window = {}
         self.cancel_closed()
         sessions = STATE / "restoring"
         shutil.rmtree(sessions, ignore_errors=True)
@@ -706,10 +967,11 @@ class Service(dbus.service.Object):
         placed_fallback = 0
         unplaced_count = 0
 
-        for index, k in enumerate(windows):
+        entries, launches = [], []
+        for index, (k, place, tries) in enumerate(work):
             tag = f"kitty-resurrect:{stamp}:{index}"
             resolved, source = pl.resolve_window_placement(
-                k, places, self.durable, clud_hints, existing_desktops,
+                k, {str(k["id"]): place}, self.durable, clud_hints, existing_desktops,
             )
             sources[source] = sources.get(source, 0) + 1
             if source == "per-pid":
@@ -722,6 +984,11 @@ class Service(dbus.service.Object):
             self.pending[tag] = resolved
             path = sessions / f"{index}.kitty-session"
             path.write_text(tag_session(k["session"], tag))
+            entries.append((tag, k, resolved, tries))
+            launches.append(path)
+        # On disk before the first window opens: see journal.py.
+        self.journal.begin(self.ledger.session, entries, keep=not retire_after)
+        for path in launches:
             # A unit of its own: the kitty this starts must not live in this
             # unit's cgroup, or restarting the service would kill every
             # terminal. Named app-kitty@ like the dock's, so the template
@@ -736,9 +1003,12 @@ class Service(dbus.service.Object):
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True)
 
-        log(f"kitty-resurrect: launched {len(windows)} window(s) sources={json.dumps(sources, sort_keys=True)}")
+        log(f"kitty-resurrect: launched {len(work)} window(s) sources={json.dumps(sources, sort_keys=True)}")
 
         def finish():
+            if self.finish_restore is not finish:
+                return False   # already done, or a later restore took over
+            self.finish_restore = None
             unclaimed = len(self.pending)
             if unclaimed:
                 log(f"{unclaimed} restored window(s) never claimed a place")
@@ -761,9 +1031,9 @@ class Service(dbus.service.Object):
                 reason = "all-claimed"
 
             self.last_restore_stats = {
-                "target": target.name,
+                "target": target.name if target else "unfinished-restore",
                 "placement_file_present": has_placement_file,
-                "total": len(windows),
+                "total": len(work),
                 "claimed": self.claimed,
                 "unclaimed": unclaimed,
                 "placed": placed_direct,
@@ -781,13 +1051,14 @@ class Service(dbus.service.Object):
             self.restoring = False
             self.pending.clear()
             shutil.rmtree(sessions, ignore_errors=True)
-            detail = f"{len(windows)} kitty window(s)"
+            detail = f"{len(work)} kitty window(s)"
             if placed_fallback or unplaced_count:
                 detail += f" ({placed_direct} saved, {placed_fallback} fallback, {unplaced_count} unplaced)"
             subprocess.Popen(["notify-send", "-a", "kitty", "-i", "kitty",
                               "Terminals restored", detail])
             return False
 
+        self.finish_restore = finish
         GLib.timeout_add(CLAIM_TIMEOUT_MS, finish)
 
 
@@ -797,7 +1068,7 @@ def tag_session(session, tag):
     for i, line in enumerate(lines):
         if line == "launch" or line.startswith("launch "):
             # A tag left over from an earlier restore would shadow the new one.
-            words = [w for w in shlex.split(line)[1:] if not w.startswith("--var=kitty_resurrect=")]
+            words = [w for w in shlex.split(line)[1:] if not w.startswith(("--var=kitty_resurrect=", "--var=kitty_resurrected="))]
             # kitty only recognises its unserialize data as the first argument.
             at = 1 if words and words[0].startswith("kitty-unserialize-data=") else 0
             words.insert(at, f"--var=kitty_resurrect={tag}")
@@ -841,8 +1112,12 @@ def main():
                 "loadScript", "ss", (str(Path(sys.argv[1]).resolve()), PLUGIN))
             if script_id < 0:
                 raise RuntimeError("KWin refused to load kitty-resurrect")
-            script = bus.get_object("org.kde.KWin", f"/Scripting/Script{script_id}")
-            dbus.Interface(script, "org.kde.kwin.Script").run()
+            # Not /Scripting/Script<id>.run(): the id is KWin's script *count*,
+            # so after an unload that path can be another script. start() runs
+            # whatever is loaded and not running yet.
+            service.script_loading()
+            bus.call_blocking("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting",
+                              "start", "", ())
             log("kitty-resurrect KWin script loaded")
             # Give the rest of the session a moment to come up first; attempt()
             # then enforces the full KDE Plasma/KWin readiness barrier (#105).
