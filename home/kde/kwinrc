@@ -1,8 +1,8 @@
 [Desktops]
 Id_1=Desktop_1
 Id_10=d6a86b34-8044-4930-b559-afea20b8f7c3
-Id_11=ded11591-20df-4d2e-a09a-bf28be4b4a1b
-Id_12=26096b8a-9c78-4021-9c0c-28cb930acb52
+Id_11=26096b8a-9c78-4021-9c0c-28cb930acb52
+Id_12=ded11591-20df-4d2e-a09a-bf28be4b4a1b
 Id_13=e5104a9a-ca6e-435c-aed7-e0829f0b8ff1
 Id_2=Desktop_2
 Id_3=Desktop_3
@@ -14,8 +14,8 @@ Id_8=Desktop_8
 Id_9=Desktop_9
 Name_1=Main
 Name_10=forge-ci
-Name_11=Soldr/Zccache
-Name_12=Tax
+Name_11=Tax
+Name_12=Soldr/Zccache
 Name_13=Hermes
 Name_2=NixOS & Hermes
 Name_3=TWP
