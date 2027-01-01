@@ -1,7 +1,16 @@
-// New Zoom windows open on DP-1 (the lower-left monitor), so a meeting does
+// New Zoom windows open on the lower-left monitor, so a meeting does
 // not take over the main 4K screen. Applied once, when the window appears:
 // dragging it elsewhere afterwards sticks for that window.
-const TARGET = "DP-1";
+// The monitor is found by position, not port name: the two side monitors have
+// identical EDIDs and a recabling moved this one from DP-1 to DP-2 (2027-01-01).
+// Lowest screen other than the largest (the main 4K); undefined if only one.
+function targetScreen() {
+    const area = s => s.geometry.width * s.geometry.height;
+    const screens = Array.from(workspace.screens);
+    const main = screens.reduce((a, b) => area(b) > area(a) ? b : a);
+    return screens.filter(s => s !== main)
+        .sort((a, b) => b.geometry.y - a.geometry.y)[0];
+}
 
 function isZoom(w) {
     const cls = String(w.resourceClass || "").toLowerCase();
@@ -11,7 +20,7 @@ function isZoom(w) {
 
 function place(w) {
     if (!w || w.deleted || w.fullScreen || !w.normalWindow || !w.managed) return;
-    const out = workspace.screens.find(s => s.name === TARGET);
+    const out = targetScreen();
     if (!out || w.output === out) return;
     workspace.sendClientToScreen(w, out);
     // Zoom remembers a size from the 4K screen; shrink it to fit if needed.

@@ -1,4 +1,4 @@
-# Zoom's windows open on DP-1, the lower-left side monitor, rather than the
+# Zoom's windows open on the lower-left side monitor, rather than the
 # main 4K screen (asked for 2026-11-20). A KWin script rather than a window
 # rule: ~/.config/kwinrulesrc holds hand-made rules (the bosn bubble), and a
 # declared rules file would replace them wholesale. The aux-screens-sticky
