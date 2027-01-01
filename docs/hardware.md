@@ -30,7 +30,9 @@ nvme0n1     953.9G ext4   scratch         a32ae84f-b9e7-47ca-b657-71ffb6dc5e42 /
 
 ## Filesystems in use
 
-
+    /dev/nvme0n1: LABEL="scratch" UUID="a32ae84f-b9e7-47ca-b657-71ffb6dc5e42" BLOCK_SIZE="4096" TYPE="ext4"
+    /dev/nvme1n1p2: LABEL="root" UUID="ea0caf0b-ae20-413c-bb57-22a9bdc5719e" BLOCK_SIZE="4096" TYPE="ext4" PARTLABEL="root" PARTUUID="ef4e7f82-f668-42af-9d41-970acffc67e2"
+    /dev/nvme1n1p1: UUID="866F-1102" BLOCK_SIZE="512" TYPE="vfat" PARTUUID="17953ae8-d528-474b-a66b-35f8085b3779"
 
 ## Displays
 
