@@ -18,193 +18,42 @@ let
                       pkgs.gawk pkgs.coreutils pkgs.qt6.qttools ];
     text = builtins.readFile ./zoom-guard/zoom-unhide.sh;
   };
-  # UUIDs keep CUDA assignments stable when its performance ordering or
-  # nvidia-smi's PCI ordering changes. The modified 2080 Ti is for models.
-  desktopGpuUuid = "GPU-b4e0b439-9095-b6cd-3c07-3db8fbc05acd";
-  modelGpuUuid = "GPU-a1c3881b-3372-4320-5cf3-ea672f86e2d0";
+  # Which card is the desktop's and which runs models is decided at boot from
+  # what is installed and plugged in. Every card can show a desktop; the one
+  # with the least VRAM among those with a monitor renders it, and the card
+  # with the most VRAM gets models.
+  # See desktop-gpu/desktop-gpu-alias.sh. It replaced pinned UUIDs, which went
+  # stale when the RTX 3060 left and put the desktop on the RTX PRO 6000.
+  #
+  # Why an alias at all: KWIN_DRM_DEVICES needs a stable, colon-free path, and
+  # neither card numbers nor PCI slots stay put when a card is added or
+  # pulled. A udev SYMLINK pinned to a slot once left kwin_wayland with no
+  # node to open and the machine without a desktop.
+  desktopGpuAlias = pkgs.writeShellApplication {
+    name = "desktop-gpu-alias";
+    runtimeInputs = [ pkgs.coreutils pkgs.gawk (lib.getBin config.hardware.nvidia.package) ];
+    text = builtins.readFile ./desktop-gpu/desktop-gpu-alias.sh;
+  };
+
+  # Dictation alone still names a card, the 2080 Ti: voxtype's CUDA build has
+  # kernels for sm_75 and sm_86 only, so "the model GPU" would hand it the
+  # Blackwell card, which it has no kernels for.
+  voxtypeGpuUuid = "GPU-a1c3881b-3372-4320-5cf3-ea672f86e2d0";
+
   mlGpu = pkgs.writeShellApplication {
     name = "ml-gpu";
     text = ''
       if [ "$#" -eq 0 ]; then
         echo "Usage: ml-gpu COMMAND [ARGUMENTS...]" >&2
-        echo "Run a CUDA model workload on the 22 GiB RTX 2080 Ti." >&2
+        echo "Run a CUDA model workload on the GPU with the most VRAM." >&2
         exit 64
       fi
-      export CUDA_VISIBLE_DEVICES=${modelGpuUuid}
+      if ! CUDA_VISIBLE_DEVICES="$(cat /run/desktop-gpu/model-uuid)"; then
+        echo "ml-gpu: no model GPU recorded; see journalctl -u desktop-gpu-alias" >&2
+        exit 1
+      fi
+      export CUDA_VISIBLE_DEVICES
       exec "$@"
-    '';
-  };
-
-  # KWIN_DRM_DEVICES needs a stable, colon-free path to the desktop GPU's DRM
-  # nodes, and which node that is does not stay put: pulling the RTX 2080 Ti
-  # renumbered the PCIe root ports and moved the RTX 3060 from 0000:06:00.0
-  # to 0000:07:00.0, so a udev SYMLINK rule pinned to the old slot created
-  # nothing and kwin_wayland died with
-  #
-  #   kwin_core: Failed to open drm node /dev/dri/desktop-gpu-render:
-  #   No such file or directory
-  #
-  # leaving the machine without a desktop. A SYMLINK rule cannot see the GPU
-  # UUID, so it can only be pinned by slot (breaks on renumbering) or by
-  # model (breaks on a card swap). This asks nvidia-smi instead, and the
-  # UUID it matches on is the same desktopGpuUuid CUDA_VISIBLE_DEVICES uses,
-  # so there is one answer to "which GPU is the desktop GPU" rather than two
-  # that can disagree.
-  #
-  # What it does for the layouts this machine actually sees:
-  #   3060 alone            -> UUID matches, alias the 3060 wherever it sits
-  #   3060 + 2080 Ti        -> UUID picks the 3060, not the ML card
-  #   2080 Ti alone         -> no UUID match, but it is the only NVIDIA GPU,
-  #                            so alias it rather than leave no desktop
-  #   two cards, no match   -> guess, and log the guess loudly: a card with
-  #                            a monitor attached that is not the ML GPU
-  #                            first, then any non-ML card. Refusing here
-  #                            left the machine with no login screen at all
-  #                            (2026-12-13: the 3060 moved to bus 4e and an
-  #                            upper/lower-case slot mismatch hid it).
-  #   no NVIDIA at all      -> exactly one DRM card is aliased as-is, with
-  #                            the bound driver logged, so a nouveau fallback
-  #                            is visible in the journal rather than silent
-  desktopGpuAlias = pkgs.writeShellApplication {
-    name = "desktop-gpu-alias";
-    runtimeInputs = [ pkgs.coreutils pkgs.gnugrep pkgs.gawk ];
-    text = ''
-      want='${desktopGpuUuid}'
-      dri=/dev/dri
-      smi='${lib.getBin config.hardware.nvidia.package}/bin/nvidia-smi'
-
-      # nvidia-smi is the one place the UUID and the PCI slot meet. It is
-      # unusable when the proprietary module did not load at all, which is
-      # itself worth seeing in the journal.
-      gpus=""
-      if [ -x "$smi" ]; then
-        raw="$("$smi" --query-gpu=uuid,pci.bus_id --format=csv,noheader 2>/dev/null || true)"
-        # When the driver is not loaded nvidia-smi writes its complaint to
-        # stdout, not stderr ("NVIDIA-SMI has failed because it couldn't
-        # communicate with the NVIDIA driver"), so keep only rows that are
-        # actually a UUID and a PCI bus id. Normalised to "UUID BUSID".
-        gpus="$(printf '%s\n' "$raw" | awk -F', *' '$1 ~ /^GPU-/ && $2 ~ /^[0-9a-fA-F]+:[0-9a-fA-F]+:[0-9a-fA-F]+\.[0-7]$/ { print $1, $2 }')"
-      fi
-
-      slot=""
-      if [ -n "$gpus" ]; then
-        slot="$(printf '%s\n' "$gpus" | awk -v want="$want" '$1 == want { print $2; exit }')"
-        if [ -z "$slot" ] && [ "$(printf '%s\n' "$gpus" | grep -c .)" -eq 1 ]; then
-          slot="$(printf '%s\n' "$gpus" | awk 'NF { print $2; exit }')"
-          echo "desktop-gpu-alias: $want is not installed; aliasing the only NVIDIA GPU ($slot)"
-        fi
-      fi
-
-      # sysfs class node ($1 = card|renderD) on PCI function $2.
-      node_for() {
-        local b
-        for n in /sys/class/drm/"$1"[0-9]*; do
-          # Connectors are card0-DP-1 etc.; only the whole-node name counts.
-          b="$(basename "$n")"
-          case "$b" in *-*) continue ;; esac
-          [ -e "$n/device" ] || continue
-          case "$(readlink -f "$n/device")" in
-            *":$2") echo "$n"; return 0 ;;
-          esac
-        done
-        return 1
-      }
-
-      card=""
-      render=""
-      if [ -n "$slot" ]; then
-        # nvidia-smi pads the PCI domain (00000000:07:00.0); sysfs does not.
-        # nvidia-smi also prints hex in upper case (4E:00.0) while sysfs
-        # uses lower case (4e:00.0); without folding, any bus number with a
-        # hex letter never matches and the two-GPU layout gets no desktop.
-        pci="''${slot#*:}"
-        pci="''${pci,,}"
-        card="$(node_for card "$pci" || true)"
-        render="$(node_for renderD "$pci" || true)"
-      fi
-
-      cards=""
-      for n in /sys/class/drm/card[0-9]*; do
-        b="$(basename "$n")"
-        case "$b" in *-*) continue ;; esac
-        # if/then rather than `test && assign`: a false test as the last
-        # command of the loop body would trip errexit.
-        if [ -e "$n/device" ]; then
-          cards="$cards$n"$'\n'
-        fi
-      done
-      count="$(printf '%s' "$cards" | grep -c . || true)"
-
-      # Render node sharing a PCI function with card $1.
-      render_for() {
-        local n
-        for n in /sys/class/drm/renderD[0-9]*; do
-          [ -e "$n/device" ] || continue
-          if [ "$(readlink -f "$n/device")" = "$(readlink -f "$1/device")" ]; then
-            echo "$n"; return 0
-          fi
-        done
-        return 1
-      }
-
-      # True when card $1 has a monitor plugged into any of its outputs.
-      has_monitor() {
-        local c
-        for c in "$1"-*/status; do
-          [ -r "$c" ] || continue
-          if [ "$(cat "$c")" = connected ]; then return 0; fi
-        done
-        return 1
-      }
-
-      if [ -z "$card" ] || [ -z "$render" ]; then
-        echo "desktop-gpu-alias: no DRM node matched $want (slot: ''${slot:-unknown}); $count DRM card(s) present; guessing" >&2
-        [ "$count" -gt 0 ] || { echo "desktop-gpu-alias: no DRM cards at all; nothing to alias" >&2; exit 1; }
-
-        # A wrong guess still gives a desktop; no alias gives none. So
-        # always pick something, and say in the journal what was picked:
-        #   1. a card with a monitor attached that is not the ML GPU
-        #   2. any card that is not the ML GPU
-        #   3. a card with a monitor attached (even the ML GPU)
-        #   4. the first card
-        ml=""
-        mlslot="$(printf '%s\n' "$gpus" | awk -v m='${modelGpuUuid}' '$1 == m { print $2; exit }')"
-        if [ -n "$mlslot" ]; then
-          mlpci="''${mlslot#*:}"
-          ml="$(node_for card "''${mlpci,,}" || true)"
-        fi
-
-        card=""
-        reason=""
-        while IFS= read -r c; do
-          [ -n "$c" ] || continue
-          if [ "$c" != "$ml" ] && has_monitor "$c"; then card="$c"; reason="monitor attached, not the ML GPU"; break; fi
-        done <<< "$cards"
-        if [ -z "$card" ]; then
-          while IFS= read -r c; do
-            [ -n "$c" ] || continue
-            if [ "$c" != "$ml" ]; then card="$c"; reason="not the ML GPU"; break; fi
-          done <<< "$cards"
-        fi
-        if [ -z "$card" ]; then
-          while IFS= read -r c; do
-            [ -n "$c" ] || continue
-            if has_monitor "$c"; then card="$c"; reason="monitor attached"; break; fi
-          done <<< "$cards"
-        fi
-        if [ -z "$card" ]; then
-          card="$(printf '%s' "$cards" | awk 'NF { print; exit }')"
-          reason="first DRM card"
-        fi
-
-        render="$(render_for "$card" || true)"
-        [ -n "$render" ] || { echo "desktop-gpu-alias: $card has no render node" >&2; exit 1; }
-        echo "desktop-gpu-alias: GUESSED $(basename "$card") at $(basename "$(readlink -f "$card/device")") ($reason; driver: $(basename "$(readlink -f "$card/device/driver")")). Update desktopGpuUuid if this is a new card." >&2
-      fi
-
-      ln -sfn "$(basename "$card")" "$dri/desktop-gpu"
-      ln -sfn "$(basename "$render")" "$dri/desktop-gpu-render"
-      echo "desktop-gpu-alias: desktop-gpu -> $(basename "$card"), desktop-gpu-render -> $(basename "$render")"
     '';
   };
 
@@ -1987,17 +1836,15 @@ in
   # than environment.variables so an editor started from Plasma -- where
   # rust-analyzer runs build scripts -- gets them too, not only a shell.
   environment.sessionVariables = {
-    # Small CUDA jobs use the desktop GPU. Model launchers override this
-    # before initializing CUDA; allocation size cannot select a GPU later.
-    CUDA_VISIBLE_DEVICES = desktopGpuUuid;
-    # Only the RTX 3060 belongs to the desktop. KWin otherwise opens both
-    # GPUs, including the 22 GiB RTX 2080 Ti reserved for ML. The udev alias
-    # below survives card-number changes and has no ':' path separators.
+    # Every card, so a monitor works on whichever one it is plugged into; the
+    # first is KWin's primary and does the rendering. Without this list KWin
+    # picks the card with the most outputs in use. The aliases
+    # (desktopGpuAlias) survive card-number changes and have no ':' of their
+    # own; KWin logs "Failed to open drm device" for the unused ones and
+    # carries on. KWIN_RENDER_NODES is left unset on purpose: a second card
+    # needs its own render node.
     # KWin reads this at startup; switching does not change a live session.
-    KWIN_DRM_DEVICES = "/dev/dri/desktop-gpu";
-    # Plasma 6.7 enumerates render nodes independently of display devices.
-    # Restrict both lists or it still initializes the ML GPU's EGL context.
-    KWIN_RENDER_NODES = "/dev/dri/desktop-gpu-render";
+    KWIN_DRM_DEVICES = "/dev/dri/desktop-gpu:/dev/dri/desktop-gpu-2:/dev/dri/desktop-gpu-3:/dev/dri/desktop-gpu-4";
     # A dev shell's own pkg-config still wins over this: nixpkgs' pkg-config
     # wrapper puts the shell's paths first. Verified with openssl_3 in a
     # nix-shell reporting 3.0.21 while this pointed at 3.6.3.
@@ -2015,11 +1862,16 @@ in
     CLUD_MAX_INSTANCES = "128";
   };
 
-  # Cover services too: PAM/login shell variables alone do not reach every
-  # systemd service. A model service can override this with Environment=.
-  systemd.settings.Manager.DefaultEnvironment = [ "CUDA_VISIBLE_DEVICES=${desktopGpuUuid}" ];
-  environment.etc."environment.d/60-gpu-default.conf".text = ''
-    CUDA_VISIBLE_DEVICES=${desktopGpuUuid}
+  # Small CUDA jobs use the desktop GPU; model launchers (ml-gpu) override
+  # this before initializing CUDA. The UUID is only known at boot, so it
+  # cannot be a sessionVariable: desktop-gpu-alias writes it to
+  # /run/desktop-gpu/env for login shells and to /run/environment.d for user
+  # services, and sets it on the system manager for system services.
+  environment.extraInit = ''
+    if [ -z "''${CUDA_VISIBLE_DEVICES:-}" ] && [ -r /run/desktop-gpu/env ]; then
+      . /run/desktop-gpu/env
+      export CUDA_VISIBLE_DEVICES
+    fi
   '';
 
   # fzf: the module installs pkgs.fzf and sources the bash integration,
@@ -2342,11 +2194,16 @@ in
   systemd.services.desktop-gpu-alias = {
     description = "Alias the desktop GPU's DRM nodes for KWIN_DRM_DEVICES";
     wantedBy = [ "multi-user.target" ];
-    before = [ "display-manager.service" ];
+    # user-sessions too: a lingering user manager reads /run/environment.d
+    # once, when it starts.
+    before = [ "display-manager.service" "systemd-user-sessions.service" ];
     after = [ "systemd-modules-load.service" ];
     serviceConfig = {
       Type = "oneshot";
       ExecStart = "${desktopGpuAlias}/bin/desktop-gpu-alias";
+      # Default CUDA device for system services; "-" because a machine with no
+      # NVIDIA driver has no env file and still needs its desktop.
+      ExecStartPost = "-${pkgs.runtimeShell} -c '${config.systemd.package}/bin/systemctl set-environment \"$(${pkgs.coreutils}/bin/cat /run/desktop-gpu/env)\"'";
     };
   };
   services.udev.extraRules = ''
@@ -2459,13 +2316,13 @@ in
     # Voxtype runs the synchronous pre-capture hook through bare `sh`.
     path = [ pkgs.voxtype pkgs.ydotool pkgs.wl-clipboard pkgs.bash ];
     environment.YDOTOOL_SOCKET = config.environment.variables.YDOTOOL_SOCKET;
-    # On the 2080 Ti, not the 3060: the 3060 drives every display, and the
-    # model voxtype keeps resident (3.3 GB) left it 84% full on 2026-11-21,
-    # enough to make KWin and kitty stutter. The 22 GiB card has the room.
+    # On the 2080 Ti, which since 2027-01-01 also drives the display. The
+    # resident model (3.3 GB) made KWin and kitty stutter on the 12 GiB 3060
+    # (84% full, 2026-11-21); the 22 GiB card has room for both.
     # The build includes sm_75 for this (CMAKE_CUDA_ARCHITECTURES above).
     # A UUID, not an index: CUDA's ordering differs from nvidia-smi's, and
     # the UUID survives enumeration changes.
-    environment.CUDA_VISIBLE_DEVICES = modelGpuUuid;
+    environment.CUDA_VISIBLE_DEVICES = voxtypeGpuUuid;
 
     # voxtype refuses to start when another instance holds the lock in
     # /run/user/1000/voxtype, and exits 1 every time. Without a start limit
@@ -3117,7 +2974,10 @@ in
   programs.bash.interactiveShellInit = ''
     # Also cover new shells in a terminal opened before the switch. Preserve
     # an explicit assignment inherited from ml-gpu or a caller's override.
-    export CUDA_VISIBLE_DEVICES="''${CUDA_VISIBLE_DEVICES:-${desktopGpuUuid}}"
+    if [ -z "''${CUDA_VISIBLE_DEVICES:-}" ] && [ -r /run/desktop-gpu/env ]; then
+      . /run/desktop-gpu/env
+      export CUDA_VISIBLE_DEVICES
+    fi
     if [ -n "''${WAYLAND_DISPLAY:-}''${DISPLAY:-}" ]; then
       # Refresh inherited pre-migration ksshaskpass settings even when the
       # parent desktop/terminal was started before the system switch.

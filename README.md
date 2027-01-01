@@ -43,27 +43,25 @@ generated, so they can drift; `scripts/capture.sh` pulls them back in.
 
 ## GPU assignments
 
-The RTX 3060 at PCI `06:00.0` drives the desktop. The modified RTX 2080 Ti at
-`07:00.0` has 22 GiB of VRAM and runs ML workloads and voxtype.
-The 2080 Ti was out of the machine from 2026-11-15 to 11-16, and pulling it
-renumbered the PCIe root ports (the 3060 moved to `07:00.0`), so nothing in
-the config names a slot any more. `system/configuration.nix` identifies the
-desktop GPU by UUID (`desktopGpuUuid`) and resolves `/dev/dri/desktop-gpu*`
-from nvidia-smi at boot, which works with one or two NVIDIA cards; with more
-than one and no UUID match it refuses to guess instead of aliasing the wrong
-card or falling back to software Mesa. KWin's display and render devices are
-restricted to that GPU. Ordinary CUDA programs and services see only the 3060
-by default. voxtype is the exception, pinned to the 2080 Ti by UUID since
-2026-11-21: its resident model left the 3060 84% full and the desktop
-stuttering. Its build therefore includes sm_75 as well as sm_86
-(`CMAKE_CUDA_ARCHITECTURES`), without which it aborts there with "no kernel
-image is available". KWin's restriction takes
-effect at the next login. Open a new shell after changing the CUDA default.
+Chosen at every boot from the cards installed, by
+`system/desktop-gpu/desktop-gpu-alias.sh`; no card is named in the config.
 
-`ml-gpu` targets the 2080 Ti by UUID (`modelGpuUuid`), so it only works with
-that card installed.
+- **Display:** a monitor works on any card, hotplug included. The desktop is
+  rendered by the card with the least VRAM among those with a monitor
+  connected (today the 22 GiB RTX 2080 Ti); monitors on another card are
+  copied across.
+- **Models:** the card with the most VRAM (today the RTX PRO 6000), through
+  `ml-gpu`.
 
-Launch CUDA model workloads on the 2080 Ti with:
+Ordinary CUDA programs and services default to the card that renders the desktop. voxtype is
+the one pin left, on the 2080 Ti by UUID (`voxtypeGpuUuid`), because its CUDA
+build only has sm_75 and sm_86 kernels (`CMAKE_CUDA_ARCHITECTURES`).
+
+See what was chosen with `journalctl -b -u desktop-gpu-alias`. A new choice
+reaches the desktop at the next login. Test the rule against fake card
+layouts with `scripts/test-desktop-gpu-alias.sh`.
+
+Launch CUDA model workloads with:
 
     ml-gpu python train.py
     ml-gpu llama-server -m /path/to/model.gguf --n-gpu-layers 99
