@@ -16,6 +16,7 @@ replacement parts and sanity-checking a restore. Nothing reads it at runtime.
 
 ```
 NAME          SIZE FSTYPE LABEL           UUID                                 MOUNTPOINT
+loop0         512M ext4                   19bfe5a6-acc2-4b07-97b7-d6e2ff6c9476 
 sda         931.5G                                                             
 ├─sda1         50M ntfs   System Reserved C7C0D431375DBADC                     
 ├─sda2        931G ntfs                   F03CCA193CC9DB2C                     
