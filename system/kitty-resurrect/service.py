@@ -465,6 +465,7 @@ class Service(dbus.service.Object):
         if windows is None:
             return
         self.last_update_time = time.monotonic()
+        hidden = {w["id"] for w in self.windows if w.get("minimized")}
         self.windows = windows
         live = {w["id"] for w in windows}
         self.mapping = {k: v for k, v in self.mapping.items() if k in live}
@@ -476,6 +477,9 @@ class Service(dbus.service.Object):
                 GLib.timeout_add(700, self.learn_focus, w["id"], w["pid"])
         self.match_titles()
         self.save_placements()
+        if any(w["id"] in hidden and not w.get("minimized")
+               and self.mapping.get(w["id"]) in self.held for w in windows):
+            self.plan_orders()
         if windows:
             self.cancel_closed()
         elif self.closed_timer is None and not self.restoring:
@@ -819,6 +823,11 @@ class Service(dbus.service.Object):
                 continue
             intent = read_json(STATE / f"placement-{key[0]}.json", {}).get(str(key[1]))
             if not intent or pl.in_place(intent, w, self.outputs, desktops):
+                continue
+            # A move to a screen with another scale waits for the client to
+            # draw, which a minimized kitty does not: five tries went into one
+            # without effect (2027-01-01). Update() sends it once it is shown.
+            if w.get("minimized"):
                 continue
             tries = self.order_tries.get(key, 0)
             if tries >= MAX_ORDERS:

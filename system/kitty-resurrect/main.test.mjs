@@ -276,3 +276,14 @@ test("a window hanging off its screen's edge keeps its rectangle, one in the voi
         assert.equal(h.kitty.frameGeometry.x === x, kept, `x=${x}`);
     }
 });
+
+test("a restored window is minimized only after it was placed", () => {
+    const h = harness({ output: "DP-1", desktops: ["d2"], minimized: true });
+    vm.runInContext(SRC, h.ctx);
+    h.ws.windows.push(h.kitty);
+    h.ws.windowAdded(h.kitty);
+    assert.deepEqual(Array.from(h.kitty.desktops, d => d.id), ["d2"]);
+    assert.equal(h.kitty.minimized, false);
+    h.dbusPayloads.find(a => a[3] === "Delay").at(-1)();
+    assert.equal(h.kitty.minimized, true);
+});

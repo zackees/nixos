@@ -207,6 +207,22 @@ class Machine(ts.ServiceTests):
         self.update()
         self.assertEqual(svc.held, set())
 
+    def test_a_minimized_window_goes_home_when_it_is_shown(self):
+        self.good_session()
+        svc = self.restore(HOME, 200, claim=False)
+        self.finish()
+        self.kwin["w2"]["minimized"] = True
+        self.update()
+        for _ in range(self.svc_mod.MAX_ORDERS + 2):
+            svc.orders = []
+            svc.plan_orders()
+            self.assertNotIn("w2", [o["id"] for o in svc.orders])
+        self.check_places()
+        svc.orders = []
+        self.kwin["w2"] = {**self.kwin["w2"], "minimized": False}
+        self.update()
+        self.assertEqual([(o["id"], o["place"]["output"]) for o in svc.orders], [("w2", "DP-2")])
+
     def test_orders_to_one_window_are_bounded(self):
         self.good_session()
         svc = self.restore(HOME, 200, claim=False)

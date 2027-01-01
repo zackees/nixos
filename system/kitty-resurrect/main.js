@@ -257,7 +257,9 @@ function claim(w) {
     const priorFocus = activeId === id ? previousActiveId : activeId;
     callDBus(NAME, PATH, NAME, "Claim", id, tag, guard("Claim reply", function (placement) {
         const p = placement ? JSON.parse(placement) : null;
-        if (hasPlacement(p)) place(w, p, priorFocus);
+        // Minimized only by the second pass: a hidden kitty does not draw, and
+        // KWin holds the move until it does.
+        if (hasPlacement(p)) place(w, Object.assign({}, p, {minimized: false}), priorFocus);
         // kitty's first configure lands after this and resets the size and
         // position; the service's Delay is the only timer a KWin script has.
         callDBus(NAME, PATH, NAME, "Delay", 800, guard("Delay reply", function () {
