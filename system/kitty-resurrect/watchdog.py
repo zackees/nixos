@@ -4,6 +4,10 @@ Pure: the probe and the actions are injected, so service.py supplies loginctl,
 journalctl and D-Bus while the tests supply fakes. The attempt cap, breaker
 and kill switch are safeguards.py's; this module only consumes them.
 """
+import enum
+from collections.abc import Callable, Mapping
+from typing import TypedDict
+
 import safeguards as sg
 
 INTERVAL = 15          # s between ticks
@@ -17,7 +21,23 @@ OUTPUT_ERRORS = (
 )
 
 
-def classify(session_active, journal, luma=None):
+class Signal(enum.Enum):
+    """The tags classify() returns; the values are the words the log and tests use."""
+    UNKNOWN = "unknown"
+    SESSION_INACTIVE = "session-inactive"
+    OUTPUT_ERRORS = "output-errors"
+    DARK_FRAME = "dark-frame"
+    OK = "ok"
+
+
+class WatchdogStatus(TypedDict):
+    """The watchdog block of `kitty-resurrect status`."""
+    breaker: sg.Breaker | None
+    attempts: list[sg.Attempt]
+    dry_run: bool
+
+
+def classify(session_active: bool | None, journal: str, luma: float | None = None) -> str:
     """Cheapest signal first: logind, then KWin's journal, then the frame."""
     if session_active is None:
         return "unknown"
@@ -30,7 +50,8 @@ def classify(session_active, journal, luma=None):
     return "ok"
 
 
-def decide(signal, disabled, breaker_open, cap_reached, session_active):
+def decide(signal: str, disabled: str | None, breaker_open: bool, cap_reached: bool,
+           session_active: bool | None):
     """(action or None, reason): the decision table in the doc, row by row."""
     if disabled:
         return None, disabled
@@ -38,9 +59,10 @@ def decide(signal, disabled, breaker_open, cap_reached, session_active):
         return None, "breaker-open"
     if cap_reached:
         return None, "attempt-cap"
-    if signal == "ok":
+    tag = Signal(signal)
+    if tag is Signal.OK:
         return None, "healthy"
-    if signal == "unknown":
+    if tag is Signal.UNKNOWN:
         return None, "unknown"
     if not session_active:
         return "activate", signal
@@ -53,14 +75,18 @@ def line(n, signal, action, outcome):
 
 
 class Watchdog:
-    def __init__(self, ledger, probe, actions, disabled, log=print, dry_run=False, luma=None):
+    def __init__(self, ledger: sg.Ledger,
+                 probe: Callable[[float | None], tuple[bool | None, str]],
+                 actions: Mapping[str, Callable[[], object]],
+                 disabled: Callable[[], str | None], log: Callable[[str], object] = print,
+                 dry_run: bool = False, luma: Callable[[float], float | None] | None = None):
         self.ledger, self.probe, self.actions = ledger, probe, actions
         self.disabled, self.log, self.dry_run, self.luma = disabled, log, dry_run, luma
-        self.since = None
-        self.action = None
-        self.quiet = None      # last no-action reason logged; log changes only
+        self.since: float | None = None
+        self.action: str | None = None
+        self.quiet: str | None = None      # last no-action reason logged; log changes only
 
-    def tick(self, now):
+    def tick(self, now: float) -> str | None:
         if self.disabled():
             return None
         since, self.since = self.since, now
@@ -69,10 +95,11 @@ class Watchdog:
         if self.luma and active and not any(e in journal for e in OUTPUT_ERRORS):
             luma = self.luma(now)
         signal = classify(active, journal, luma)
+        tag = Signal(signal)
 
         last = self.ledger.attempts[-1] if self.ledger.attempts else None
-        if last and last.get("outcome") == "started":
-            outcome = "ok" if signal == "ok" else "failed"
+        if last and sg.parse_outcome(last.get("outcome")) is sg.Outcome.STARTED:
+            outcome = "ok" if tag is Signal.OK else "failed"
             self.ledger.finish(outcome, now, signal)
             self.log(line(len(self.ledger.attempts), signal, self.action or "-", outcome))
 
@@ -81,9 +108,9 @@ class Watchdog:
         action, reason = decide(signal, None, self.ledger.breaker_open,
                                 not gate.allowed and gate.reason == "attempt-cap", active)
         if action is None:
-            if signal != "ok" and reason != self.quiet:
+            if tag is not Signal.OK and reason != self.quiet:
                 self.log(line(gate.attempt, signal, "none", reason))
-            self.quiet = None if signal == "ok" else reason
+            self.quiet = None if tag is Signal.OK else reason
             return None
         self.quiet = None
         self.action = action

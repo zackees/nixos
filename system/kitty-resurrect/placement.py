@@ -8,7 +8,156 @@ import os
 import re
 import shlex
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple, NewType, NotRequired, TypedDict, cast
+
+# ── records shared with service.py, main.js and clud's hint database ──
+#
+# Parsed JSON is typed here, at the edge functions below. A key a producer may
+# leave out is NotRequired (or the whole record is total=False) and is read
+# with .get(), so the type says what the code actually has to handle.
+
+
+class KittyWindow(TypedDict):
+    """A window in kitty-<pid>.json: kitty's own snapshot of one OS window."""
+    id: int
+    title: NotRequired[str]
+    session: NotRequired[str]
+
+
+class KWinWindow(TypedDict):
+    """A kitty window as main.js reports it in Update: where KWin has it now."""
+    id: str                 # KWin internalId
+    pid: int
+    caption: str
+    output: str             # "" when the window is on no screen
+    desktops: list[str]
+    desktopNames: list[str]
+    x: int
+    y: int
+    width: int
+    height: int
+    minimized: bool
+    active: bool
+    seq: int
+    tile: list[int] | None  # KWin tile path from the desktop root, None for a quick tile
+    gestures: int
+
+
+class Screen(TypedDict, total=False):
+    """A monitor's identity and rectangle, as a saved place records the one it was on."""
+    make: str
+    model: str
+    serial: str
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+class Output(Screen):
+    """A monitor as KWin reports it in screensNow(): its connector name and rectangle."""
+    name: str
+
+
+class Desktop(TypedDict):
+    """A KDE virtual desktop, as KWin's VirtualDesktopManager lists it."""
+    id: str
+    name: str
+    position: NotRequired[int]
+
+
+class Place(TypedDict, total=False):
+    """Where a window belongs: a monitor, a rectangle, virtual desktops, a tile.
+
+    Every key is optional. A place that names no monitor and no desktop is not
+    a place at all (has_placement_target).
+    """
+    output: str
+    screen: Screen
+    desktops: list[str]
+    desktopNames: list[str]
+    desktopName: str
+    createDesktopName: str
+    x: int
+    y: int
+    width: int
+    height: int
+    minimized: bool
+    tile: list[int] | None
+
+
+class DurableEntry(Place, total=False):
+    """A Place as last-known-placements.json keeps it, with the time it was written."""
+    updated_at: float
+
+
+class DurableFile(TypedDict, total=False):
+    """last-known-placements.json: one table per way of finding a window again."""
+    by_token: dict[str, DurableEntry]
+    by_cwd: dict[str, DurableEntry]
+    by_title: dict[str, DurableEntry]
+
+
+class CludHint(TypedDict, total=False):
+    """A TerminalHint row from clud's ~/.clud/data.sqlite3, looked up by token."""
+    desktop_id: str
+    desktop_name: str
+    output_name: str
+    workspace_group: str
+
+
+class CludHintUpdate(TypedDict):
+    """One item of the batch that `clud resurrect set-hint --batch-json -` reads."""
+    token: str
+    os_window_id: str
+    desktop_id: NotRequired[str]
+    desktop_name: NotRequired[str]
+    output_name: NotRequired[str]
+
+
+class WindowMeta(TypedDict):
+    """What extract_window_meta finds in one kitty window."""
+    tokens: list[str]
+    cwds: list[str]
+    primary_cwd: str
+    repo_name: str
+    has_clud: bool
+    title: str
+
+
+class UnserializeData(TypedDict, total=False):
+    """The JSON after kitty-unserialize-data= in a kitty session's launch line."""
+    id: int
+    cmd_at_shell_startup: str | list[str] | None
+
+
+# Which tier found a placement: "per-pid", "durable-index", "clud-hint",
+# "cwd-map", "dedicated-desktop" or "unplaced". Logged and counted, never matched
+# on, so it stays a free label rather than an enum.
+PlacementSource = NewType("PlacementSource", str)
+
+
+class PlacementResolution(NamedTuple):
+    """resolve_window_placement's result: the place, and the tier that found it."""
+    place: Place | None
+    source: PlacementSource
+
+
+class Reconciled(NamedTuple):
+    """reconcile's result: what to remember for a window, and whether it is held."""
+    place: Place | None
+    held: bool
+
+
+@dataclass(frozen=True)
+class CwdRule:
+    """One DEFAULT_CWD_DESKTOP_MAP row: a path prefix under $HOME and its desktop name."""
+    prefix: str
+    desktop: str
+
 
 UNSERIALIZE = "kitty-unserialize-data="
 TOKEN_VAR_RE = re.compile(r"--var=clud_resurrect=([^\s'\"]+)")
@@ -20,36 +169,58 @@ HOME = os.path.expanduser("~")
 # Longest-prefix rules for multi-word / aliased KDE virtual desktop names.
 # Evaluated before automatic case-insensitive repo basename matching.
 DEFAULT_CWD_DESKTOP_MAP = (
-    ("/dev/forge-ci/soldr", "Soldr/Zccache"),
-    ("/dev/forge-ci/zccache", "Soldr/Zccache"),
-    ("/dev/forge-ci", "forge-ci"),
-    ("/dev/talos-hq/hermes", "Hermes"),
-    ("/dev/talos-hq/clud", "Clud"),
-    ("/dev/talos-hq", "talos-hq"),
-    ("/dev/hermes", "Hermes"),
-    ("/dev/nixos", "NixOS & Hermes"),
-    ("/dev/fastled", "FastLED"),
-    ("/dev/twp", "TWP"),
-    ("/dev/clud", "Clud"),
-    ("/dev/obs-rust", "obs-rust"),
-    ("/dev/zachvorhies_com", "zach vorhies"),
+    CwdRule("/dev/forge-ci/soldr", "Soldr/Zccache"),
+    CwdRule("/dev/forge-ci/zccache", "Soldr/Zccache"),
+    CwdRule("/dev/forge-ci", "forge-ci"),
+    CwdRule("/dev/talos-hq/hermes", "Hermes"),
+    CwdRule("/dev/talos-hq/clud", "Clud"),
+    CwdRule("/dev/talos-hq", "talos-hq"),
+    CwdRule("/dev/hermes", "Hermes"),
+    CwdRule("/dev/nixos", "NixOS & Hermes"),
+    CwdRule("/dev/fastled", "FastLED"),
+    CwdRule("/dev/twp", "TWP"),
+    CwdRule("/dev/clud", "Clud"),
+    CwdRule("/dev/obs-rust", "obs-rust"),
+    CwdRule("/dev/zachvorhies_com", "zach vorhies"),
 )
 
 MAX_DURABLE_ENTRIES = 256
 
 
-def _norm_path(path):
+def parse_unserialize_data(text: str) -> UnserializeData:  # pyrighter: edge
+    """Decode the JSON after kitty-unserialize-data=.
+
+    kitty writes this payload and its keys are optional. Anything but an object
+    is a ValueError, which the caller skips like any other malformed payload.
+    """
+    decoded: object = json.loads(text)
+    if not isinstance(decoded, dict):
+        raise ValueError
+    return cast(UnserializeData, cast(object, decoded))
+
+
+def parse_durable_index(text: str) -> DurableFile:  # pyrighter: edge
+    """Decode last-known-placements.json. A top level that is not an object is empty."""
+    decoded: object = json.loads(text)
+    if not isinstance(decoded, dict):
+        return DurableFile()
+    # Our own writer's format. The tables are trusted; every read of them
+    # goes through .get() with a default, so a missing one is empty.
+    return cast(DurableFile, cast(object, decoded))
+
+
+def _norm_path(path: str | None) -> str:
     if not path:
         return ""
     p = os.path.expanduser(str(path).strip())
     return os.path.normpath(p)
 
 
-def _home_dir():
+def _home_dir() -> str:
     return _norm_path(os.path.expanduser("~"))
 
 
-def _rel_to_home(norm_path):
+def _rel_to_home(norm_path: str) -> str:
     """Strip current $HOME or `/home/<user>` prefix for repo-path matching."""
     home_norm = _home_dir()
     if norm_path == home_norm:
@@ -62,21 +233,31 @@ def _rel_to_home(norm_path):
     return norm_path
 
 
-def _norm_key(name):
+def _norm_key(name: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(name or "").lower())
 
 
-def _strip_trailing_digits(name):
+def _strip_trailing_digits(name: str) -> str:
     return re.sub(r"\d+$", "", name)
 
 
-def extract_window_meta(window_entry):
+def _find_tokens(pattern: re.Pattern[str], text: str) -> list[str]:
+    """Every match of `pattern` in `text`. Each pattern has one group, so findall yields strings."""
+    tokens: list[str] = []
+    for match in pattern.finditer(text):
+        tok = match.group(1)
+        if isinstance(tok, str):
+            tokens.append(tok)
+    return tokens
+
+
+def extract_window_meta(window_entry: KittyWindow) -> WindowMeta:
     """Parse a serialized kitty-<pid>.json window entry for routing metadata."""
     session = str(window_entry.get("session") or "")
     title = str(window_entry.get("title") or "")
-    tokens = []
-    seen_tokens = set()
-    cwds = []
+    tokens: list[str] = []
+    seen_tokens: set[str] = set()
+    cwds: list[str] = []
     has_clud = False
 
     for line in session.splitlines():
@@ -85,12 +266,12 @@ def extract_window_meta(window_entry):
             if wd and wd not in cwds:
                 cwds.append(wd)
         if line.startswith("launch "):
-            for tok in TOKEN_VAR_RE.findall(line):
+            for tok in _find_tokens(TOKEN_VAR_RE, line):
                 if tok and tok not in seen_tokens:
                     seen_tokens.add(tok)
                     tokens.append(tok)
                     has_clud = True
-            for tok in TOKEN_FLAG_RE.findall(line):
+            for tok in _find_tokens(TOKEN_FLAG_RE, line):
                 if tok and tok not in seen_tokens:
                     seen_tokens.add(tok)
                     tokens.append(tok)
@@ -99,7 +280,7 @@ def extract_window_meta(window_entry):
                 try:
                     for word in shlex.split(line):
                         if word.startswith(UNSERIALIZE):
-                            data = json.loads(word[len(UNSERIALIZE):])
+                            data = parse_unserialize_data(word[len(UNSERIALIZE):])
                             cmd = data.get("cmd_at_shell_startup")
                             if isinstance(cmd, list):
                                 cmd_str = " ".join(str(w) for w in cmd)
@@ -107,7 +288,7 @@ def extract_window_meta(window_entry):
                                 cmd_str = str(cmd or "")
                             if "clud" in cmd_str:
                                 has_clud = True
-                            for tok in TOKEN_FLAG_RE.findall(cmd_str):
+                            for tok in _find_tokens(TOKEN_FLAG_RE, cmd_str):
                                 if tok and tok not in seen_tokens:
                                     seen_tokens.add(tok)
                                     tokens.append(tok)
@@ -136,7 +317,7 @@ def extract_window_meta(window_entry):
     }
 
 
-def has_placement_target(place):
+def has_placement_target(place: Place | None) -> bool:
     if not isinstance(place, dict):
         return False
     return bool(
@@ -155,18 +336,38 @@ def has_placement_target(place):
 # the EDID alone is not one either. A place therefore carries the screen it was
 # recorded on (EDID identity and rectangle) and is matched on all of it.
 
-def _ident(screen):
-    return tuple(str(screen.get(k) or "") for k in ("make", "model", "serial"))
+class _Identity(NamedTuple):
+    """A monitor's EDID identity: make, model and serial."""
+    make: str
+    model: str
+    serial: str
+
+    def known(self) -> bool:
+        return bool(self.make or self.model or self.serial)
 
 
-def _near(a, b, keys):
-    return all(a.get(k) is not None and b.get(k) is not None and abs(a[k] - b[k]) <= 2
-               for k in keys)
+def _ident(screen: Screen) -> _Identity:
+    return _Identity(str(screen.get("make") or ""), str(screen.get("model") or ""),
+                     str(screen.get("serial") or ""))
 
 
-def match_output(place, outputs):
+def _close(a: int | None, b: int | None) -> bool:
+    return a is not None and b is not None and abs(a - b) <= 2
+
+
+def _near_size(a: Screen, b: Screen) -> bool:
+    return _close(a.get("width"), b.get("width")) and _close(a.get("height"), b.get("height"))
+
+
+def _near_rect(a: Screen, b: Screen) -> bool:
+    return _close(a.get("x"), b.get("x")) and _close(a.get("y"), b.get("y")) and _near_size(a, b)
+
+
+def match_output(place: Place | None, outputs: Sequence[Output] | None) -> Output | None:
     """The live output `place` belongs on, or None while it is not connected."""
-    name = (place or {}).get("output")
+    if not place:
+        return None
+    name = place.get("output")
     if not name:
         return None
     outputs = outputs or []
@@ -174,35 +375,43 @@ def match_output(place, outputs):
     want = place.get("screen")
     if not isinstance(want, dict):
         return named   # saved before screens were recorded
-    size, rect = ("width", "height"), ("x", "y", "width", "height")
-    if not any(_ident(want)):
-        return named or next((o for o in outputs if _near(o, want, rect)), None)
+    if not _ident(want).known():
+        return named or next((o for o in outputs if _near_rect(o, want)), None)
     twins = [o for o in outputs if _ident(o) == _ident(want)]
-    for group in ([o for o in twins if _near(o, want, rect)],
+    for group in ([o for o in twins if _near_rect(o, want)],
                   [o for o in twins if o.get("name") == name],
-                  [o for o in twins if _near(o, want, size)],
+                  [o for o in twins if _near_size(o, want)],
                   twins,
                   # Another monitor standing exactly where that one stood.
-                  [o for o in outputs if _near(o, want, rect)]):
+                  [o for o in outputs if _near_rect(o, want)]):
         if len(group) == 1:
             return group[0]
     # The port may now carry a different monitor: say "not here" rather than
     # guess, and the place is kept until the right one returns. Only a port
     # whose monitor reports no EDID gets the benefit of the doubt.
-    return named if named and not any(_ident(named)) else None
+    return named if named and not _ident(named).known() else None
 
 
-def live_desktops(place, existing):
+def live_desktops(place: Place | None, existing: Sequence[Desktop] | None) -> list[str]:
     """Ids of the desktops `place` names that exist, by id and then by name."""
     ids = {d["id"] for d in existing or []}
-    found = [d for d in (place or {}).get("desktops") or [] if d in ids]
+    wanted = place.get("desktops") if place else None
+    found = [d for d in wanted or [] if d in ids]
     if found:
         return found
-    names = [str(n).strip().lower() for n in (place or {}).get("desktopNames") or [] if n]
+    wanted_names = place.get("desktopNames") if place else None
+    names = [str(n).strip().lower() for n in wanted_names or [] if n]
     return [d["id"] for d in existing or [] if str(d.get("name") or "").strip().lower() in names]
 
 
-def for_outputs(place, outputs):
+def _shift(value: int | None, saved: int | None, now: int | None) -> int | None:
+    """`value` moved by how far its monitor moved; unchanged when any of the three is unknown."""
+    if value is None or saved is None or now is None:
+        return value
+    return value + (now - saved)
+
+
+def for_outputs(place: Place | None, outputs: Sequence[Output] | None) -> Place | None:
     """`place` as KWin should apply it on today's monitors.
 
     With its monitor missing only the desktop is left: the right desktop on
@@ -210,23 +419,32 @@ def for_outputs(place, outputs):
     """
     if not place:
         return place
-    out = {k: v for k, v in place.items() if k != "screen"}
+    out = place.copy()
+    out.pop("screen", None)
     if not place.get("output"):
         return out
     target = match_output(place, outputs)
     if target is None:
-        for k in ("output", "x", "y", "width", "height", "tile"):
-            out.pop(k, None)
+        out.pop("output", None)
+        out.pop("x", None)
+        out.pop("y", None)
+        out.pop("width", None)
+        out.pop("height", None)
+        out.pop("tile", None)
         return out
     out["output"] = target["name"]
-    screen = place.get("screen") or {}
-    for k in ("x", "y"):
-        if out.get(k) is not None and screen.get(k) is not None and target.get(k) is not None:
-            out[k] += target[k] - screen[k]
+    screen: Screen = place.get("screen") or {}
+    moved_x = _shift(out.get("x"), screen.get("x"), target.get("x"))
+    if moved_x is not None:
+        out["x"] = moved_x
+    moved_y = _shift(out.get("y"), screen.get("y"), target.get("y"))
+    if moved_y is not None:
+        out["y"] = moved_y
     return out
 
 
-def in_place(intent, observed, outputs, existing_desktops):
+def in_place(intent: Place | None, observed: Place, outputs: Sequence[Output] | None,
+             existing_desktops: Sequence[Desktop] | None) -> bool:
     """Is the window on the screen and desktop `intent` asks for, as far as
     both exist right now?"""
     target = match_output(intent, outputs)
@@ -236,7 +454,9 @@ def in_place(intent, observed, outputs, existing_desktops):
     return not want or set(want) == set(observed.get("desktops") or [])
 
 
-def reconcile(intent, observed, outputs, existing_desktops, moved, settled, held):
+def reconcile(intent: Place | None, observed: Place, outputs: Sequence[Output] | None,
+              existing_desktops: Sequence[Desktop] | None, moved: bool, settled: bool,
+              held: bool) -> Reconciled:
     """What to remember for a window: `(place, held)`.
 
     Where a window *is* only becomes where it *belongs* when the user moved it
@@ -246,18 +466,18 @@ def reconcile(intent, observed, outputs, existing_desktops, moved, settled, held
     every later boot restoring all terminals onto one desktop. Such a window
     is `held`: its intent stands and the service keeps trying to honour it.
     """
-    if moved or not has_placement_target(intent):
-        return observed, False
+    if moved or intent is None or not has_placement_target(intent):
+        return Reconciled(observed, False)
     if not settled:
-        return intent, True
+        return Reconciled(intent, True)
     if intent.get("output") and match_output(intent, outputs) is None:
-        return intent, True
+        return Reconciled(intent, True)
     if in_place(intent, observed, outputs, existing_desktops):
-        return observed, False
-    return (intent, True) if held else (observed, False)
+        return Reconciled(observed, False)
+    return Reconciled(intent, True) if held else Reconciled(observed, False)
 
 
-def _match_existing_desktop(name, existing_desktops):
+def _match_existing_desktop(name: str | None, existing_desktops: Sequence[Desktop] | None) -> Desktop | None:
     if not name or not existing_desktops:
         return None
     target_lower = name.strip().lower()
@@ -280,7 +500,8 @@ def _match_existing_desktop(name, existing_desktops):
     return None
 
 
-def resolve_desktop_for_cwd(cwd, existing_desktops, explicit_map=DEFAULT_CWD_DESKTOP_MAP):
+def resolve_desktop_for_cwd(cwd: str, existing_desktops: Sequence[Desktop] | None,
+                            explicit_map: Sequence[CwdRule] = DEFAULT_CWD_DESKTOP_MAP) -> Desktop | None:
     """Map a working directory to an existing KDE desktop dict, or None."""
     norm = _norm_path(cwd)
     rel = _rel_to_home(norm)
@@ -288,9 +509,10 @@ def resolve_desktop_for_cwd(cwd, existing_desktops, explicit_map=DEFAULT_CWD_DES
         return None
 
     # Longest explicit rule prefix match first.
-    best_name = None
+    best_name: str | None = None
     best_len = -1
-    for prefix, desktop_name in explicit_map:
+    for rule in explicit_map:
+        prefix, desktop_name = rule.prefix, rule.desktop
         if rel == prefix or (
             rel.startswith(prefix)
             and len(rel) > len(prefix)
@@ -310,51 +532,81 @@ def resolve_desktop_for_cwd(cwd, existing_desktops, explicit_map=DEFAULT_CWD_DES
     return None
 
 
+def _without_stamp(entry: DurableEntry | None) -> DurableEntry:
+    """An entry's content, without the time it was written."""
+    content: DurableEntry = {} if entry is None else entry.copy()
+    content.pop("updated_at", None)
+    return content
+
+
 class DurablePlacementIndex:
     """Cross-boot fallback placement index stored in last-known-placements.json."""
 
-    def __init__(self, path):
-        self.path = Path(path)
-        self.by_token = {}
-        self.by_cwd = {}
-        self.by_title = {}
-        self._dirty = False
+    def __init__(self, path: Path | str) -> None:
+        self.path: Path = Path(path)
+        self.by_token: dict[str, DurableEntry] = {}
+        self.by_cwd: dict[str, DurableEntry] = {}
+        self.by_title: dict[str, DurableEntry] = {}
+        self._dirty: bool = False
         self._load()
 
-    def _load(self):
+    def _load(self) -> None:
         try:
-            data = json.loads(self.path.read_text())
-            if isinstance(data, dict):
-                self.by_token = dict(data.get("by_token") or {})
-                self.by_cwd = dict(data.get("by_cwd") or {})
-                self.by_title = dict(data.get("by_title") or {})
+            data = parse_durable_index(self.path.read_text())
+            self.by_token = dict(data.get("by_token") or {})
+            self.by_cwd = dict(data.get("by_cwd") or {})
+            self.by_title = dict(data.get("by_title") or {})
         except (OSError, ValueError):
             pass
 
-    def _compact(self, table):
+    def _compact(self, table: dict[str, DurableEntry]) -> dict[str, DurableEntry]:
         if len(table) <= MAX_DURABLE_ENTRIES:
             return table
         items = sorted(table.items(), key=lambda kv: kv[1].get("updated_at", 0))
         return dict(items[-MAX_DURABLE_ENTRIES:])
 
-    def record(self, window_entry, place, now=None):
-        if not has_placement_target(place):
+    def record(self, window_entry: KittyWindow, place: Place | None, now: float | None = None) -> None:
+        if place is None or not has_placement_target(place):
             return
         meta = extract_window_meta(window_entry)
-        entry = {
-            k: place.get(k)
-            for k in ("output", "screen", "desktops", "desktopNames", "x", "y", "width", "height", "minimized", "tile")
-            if place.get(k) is not None
-        }
+        entry: DurableEntry = {}
+        value = place.get("output")
+        if value is not None:
+            entry["output"] = value
+        screen = place.get("screen")
+        if screen is not None:
+            entry["screen"] = screen
+        desktops = place.get("desktops")
+        if desktops is not None:
+            entry["desktops"] = desktops
+        desktop_names = place.get("desktopNames")
+        if desktop_names is not None:
+            entry["desktopNames"] = desktop_names
+        x = place.get("x")
+        if x is not None:
+            entry["x"] = x
+        y = place.get("y")
+        if y is not None:
+            entry["y"] = y
+        width = place.get("width")
+        if width is not None:
+            entry["width"] = width
+        height = place.get("height")
+        if height is not None:
+            entry["height"] = height
+        minimized = place.get("minimized")
+        if minimized is not None:
+            entry["minimized"] = minimized
+        tile = place.get("tile")
+        if tile is not None:
+            entry["tile"] = tile
         entry["updated_at"] = now if now is not None else time.time()
 
-        def _put(table, key):
+        def _put(table: dict[str, DurableEntry], key: str | None) -> None:
             if not key:
                 return
             old = table.get(key)
-            old_cmp = {k: v for k, v in (old or {}).items() if k != "updated_at"}
-            new_cmp = {k: v for k, v in entry.items() if k != "updated_at"}
-            if old_cmp != new_cmp:
+            if _without_stamp(old) != _without_stamp(entry):
                 table[key] = entry
                 self._dirty = True
 
@@ -366,18 +618,18 @@ class DurablePlacementIndex:
         if title and not title.startswith("kitty-resurrect:") and title != "~":
             _put(self.by_title, title)
 
-    def lookup(self, window_entry):
+    def lookup(self, window_entry: KittyWindow) -> DurableEntry | None:
         meta = extract_window_meta(window_entry)
         for tok in meta["tokens"]:
             if tok in self.by_token:
-                return dict(self.by_token[tok])
+                return self.by_token[tok].copy()
         if meta["primary_cwd"] and meta["primary_cwd"] in self.by_cwd:
-            return dict(self.by_cwd[meta["primary_cwd"]])
+            return self.by_cwd[meta["primary_cwd"]].copy()
         if meta["title"] and meta["title"] in self.by_title:
-            return dict(self.by_title[meta["title"]])
+            return self.by_title[meta["title"]].copy()
         return None
 
-    def save(self):
+    def save(self) -> None:
         if not self._dirty:
             return
         self.by_token = self._compact(self.by_token)
@@ -385,38 +637,43 @@ class DurablePlacementIndex:
         self.by_title = self._compact(self.by_title)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(".tmp-" + self.path.name)
-        tmp.write_text(json.dumps({
+        payload: DurableFile = {
             "by_token": self.by_token,
             "by_cwd": self.by_cwd,
             "by_title": self.by_title,
-        }))
+        }
+        tmp.write_text(json.dumps(payload))
         os.replace(tmp, self.path)
         self._dirty = False
 
 
-def _place_from_clud_hint(hint):
+def _place_from_clud_hint(hint: CludHint | None) -> Place | None:
     if not isinstance(hint, dict):
         return None
-    out = {}
-    if hint.get("output_name"):
-        out["output"] = str(hint["output_name"])
-    if hint.get("desktop_id"):
-        out["desktops"] = [str(hint["desktop_id"])]
-    if hint.get("desktop_name"):
-        out["desktopNames"] = [str(hint["desktop_name"])]
-    elif hint.get("workspace_group"):
-        out["desktopNames"] = [str(hint["workspace_group"])]
+    out: Place = {}
+    output_name = hint.get("output_name")
+    if output_name:
+        out["output"] = str(output_name)
+    desktop_id = hint.get("desktop_id")
+    if desktop_id:
+        out["desktops"] = [str(desktop_id)]
+    desktop_name = hint.get("desktop_name")
+    workspace_group = hint.get("workspace_group")
+    if desktop_name:
+        out["desktopNames"] = [str(desktop_name)]
+    elif workspace_group:
+        out["desktopNames"] = [str(workspace_group)]
     return out if has_placement_target(out) else None
 
 
 def resolve_window_placement(
-    window_entry,
-    per_pid_places,
-    durable_index,
-    clud_hints,
-    existing_desktops,
-    explicit_map=DEFAULT_CWD_DESKTOP_MAP,
-):
+    window_entry: KittyWindow,
+    per_pid_places: dict[str, Place] | None,
+    durable_index: DurablePlacementIndex | None,
+    clud_hints: dict[str, CludHint] | None,
+    existing_desktops: Sequence[Desktop] | None,
+    explicit_map: Sequence[CwdRule] = DEFAULT_CWD_DESKTOP_MAP,
+) -> PlacementResolution:
     """5-tier placement resolution for a restored Kitty OS window (#104).
 
     Returns `(placement_dict_or_None, source_label)`.
@@ -424,15 +681,15 @@ def resolve_window_placement(
     os_id = str(window_entry.get("id"))
 
     # Tier 1: exact per-PID placement-<pid>.json
-    direct = (per_pid_places or {}).get(os_id)
-    if has_placement_target(direct):
-        return dict(direct), "per-pid"
+    direct = per_pid_places.get(os_id) if per_pid_places else None
+    if direct is not None and has_placement_target(direct):
+        return PlacementResolution(direct.copy(), PlacementSource("per-pid"))
 
     # Tier 2: durable cross-boot last-known-placements.json
     if durable_index is not None:
         cached = durable_index.lookup(window_entry)
-        if has_placement_target(cached):
-            return cached, "durable-index"
+        if cached is not None and has_placement_target(cached):
+            return PlacementResolution(cached, PlacementSource("durable-index"))
 
     meta = extract_window_meta(window_entry)
 
@@ -441,33 +698,36 @@ def resolve_window_placement(
         for tok in meta["tokens"]:
             p = _place_from_clud_hint(clud_hints.get(tok))
             if p is not None:
-                return p, "clud-hint"
+                return PlacementResolution(p, PlacementSource("clud-hint"))
 
     # Tier 4: CWD / repo name matched against existing KDE virtual desktops
     if meta["primary_cwd"]:
         desk = resolve_desktop_for_cwd(meta["primary_cwd"], existing_desktops, explicit_map=explicit_map)
         if desk is not None:
-            return {
+            return PlacementResolution({
                 "desktops": [desk["id"]],
                 "desktopNames": [desk.get("name") or ""],
-            }, "cwd-map"
+            }, PlacementSource("cwd-map"))
 
     # Tier 5: dedicated virtual desktop creation for unassigned clud workspaces
     if meta["has_clud"] and meta["repo_name"]:
-        return {"createDesktopName": meta["repo_name"]}, "dedicated-desktop"
+        return PlacementResolution({"createDesktopName": meta["repo_name"]},
+                                   PlacementSource("dedicated-desktop"))
 
-    return None, "unplaced"
+    return PlacementResolution(None, PlacementSource("unplaced"))
 
 
-def build_clud_hint_updates(windows_state, placements, desktop_id_to_name=None):
+def build_clud_hint_updates(windows_state: Sequence[KittyWindow] | None,
+                            placements: dict[str, Place] | None,
+                            desktop_id_to_name: dict[str, str] | None = None) -> list[CludHintUpdate]:
     """Build batch payload for `clud resurrect set-hint --batch-json -`."""
     id_to_name = desktop_id_to_name or {}
-    updates = []
-    seen = set()
+    updates: list[CludHintUpdate] = []
+    seen: set[str] = set()
     for win in windows_state or []:
         os_id = str(win.get("id"))
-        place = (placements or {}).get(os_id)
-        if not has_placement_target(place):
+        place = placements.get(os_id) if placements else None
+        if place is None or not has_placement_target(place):
             continue
         meta = extract_window_meta(win)
         if not meta["tokens"]:
@@ -480,12 +740,13 @@ def build_clud_hint_updates(windows_state, placements, desktop_id_to_name=None):
             if desktop_names and desktop_names[0]
             else (id_to_name.get(desktop_id) if desktop_id else None)
         )
-        output_name = str(place["output"]) if place.get("output") else None
+        output = place.get("output")
+        output_name = str(output) if output else None
         for tok in meta["tokens"]:
             if tok in seen:
                 continue
             seen.add(tok)
-            item = {"token": tok, "os_window_id": os_id}
+            item: CludHintUpdate = {"token": tok, "os_window_id": os_id}
             if desktop_id:
                 item["desktop_id"] = desktop_id
             if desktop_name:

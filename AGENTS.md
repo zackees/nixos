@@ -437,6 +437,11 @@ for kitty's Python 3.14. To load a changed
 `kitty_snapshot.py` into a running kitty, `touch` the dotfiles
 `tab_bar.py` and send kitty SIGUSR1: kitty skips re-importing an unchanged
 `tab_bar.py`, so a bare SIGUSR1 leaves the old timers running.
+After changing any of this Python, run `scripts/pyrighter-kitty.sh` (0 errors).
+It cannot see cost: running-process's health probe was correctly typed and ran
+128 hashing threads inside kitty every 2 s (2027-01-01), which stalled the main
+thread for up to 0.2 s at a time. So after changing what kitty loads, also check
+that `ps -L -o pcpu,comm -p <kitty>` shows no busy thread you did not expect.
 
 **`placement-<pid>.json` is where a terminal belongs, not where it was seen.**
 On 2026-12-31 one boot placed none of its 16 restored terminals; they piled up

@@ -9,8 +9,45 @@ import os
 import json
 import shlex
 import uuid
+from dataclasses import dataclass
+from enum import Enum
+from typing import Callable, NotRequired, Protocol, TypedDict
 
 from kittens.tui.handler import result_handler
+
+
+class _SourceSpec(TypedDict):
+    # The KWin script's view of the terminal that asked for the paste.
+    pid: int
+    title: str
+    token: NotRequired[str]
+
+
+class _ClipWire(TypedDict, total=False):
+    # kitty-worker's reply to {'op': 'clip'}; each key is present only for some kinds.
+    error: str
+    kind: str
+    path: str
+    size: int
+
+
+class _ClipKind(Enum):
+    IMAGE = 'image'
+    OTHER = 'other'  # text, or anything else: pasted as the clipboard text
+
+
+@dataclass(frozen=True)
+class _ClipReply:
+    error: str
+    kind: _ClipKind
+    path: str
+    size: int
+
+
+class _Worker(Protocol):
+    # The kitty-worker client methods this kitten uses (system/kitty-worker).
+    def request(self, msg: dict[str, str], callback: Callable[[_ClipWire], None]) -> None: ...
+    def delete(self, path: str) -> None: ...
 
 # The declaratively provisioned user Python includes Tk. Run its GUI outside
 # Kitty's event loop; Kitty's own confirmation is a full-pane overlay.
@@ -125,9 +162,9 @@ sys.exit(0 if accepted else 1)
 '''
 
 
-def _source_identity(window):
+def _source_identity(window) -> _SourceSpec:
     from kitty.fast_data_types import get_os_window_title
-    return dict(pid=os.getpid(), title=get_os_window_title(window.os_window_id) or window.title)
+    return _SourceSpec(pid=os.getpid(), title=get_os_window_title(window.os_window_id) or window.title)
 
 
 def _confirm_popup(boss, message, callback, window):
@@ -138,10 +175,11 @@ def _confirm_popup(boss, message, callback, window):
         callback(error is None and status == 0)
 
     spec = _source_identity(window)
-    spec['token'] = 'KittyPaste' + uuid.uuid4().hex
+    token = 'KittyPaste' + uuid.uuid4().hex
+    spec['token'] = token
     script = KWIN_CODE.replace('__SPEC__', json.dumps(spec))
     boss.run_background_process(
-        [POPUP_PYTHON, '-c', POPUP_CODE, message, spec['token'], script],
+        [POPUP_PYTHON, '-c', POPUP_CODE, message, token, script],
         notify_on_death=finished)
 
 
@@ -154,8 +192,22 @@ def main(args):
     raise SystemExit('This kitten must be used only from a kitty.conf mapping')
 
 
+# pyrighter: edge -- the worker's reply is read once here, into a typed record.
+# path and size exist only for an image, and a missing one is a KeyError, as
+# reply['path'] was before.
+def parse_clip_reply(raw: _ClipWire) -> _ClipReply:
+    error = raw.get('error', '')
+    if raw.get('kind') != 'image':
+        return _ClipReply(error=error, kind=_ClipKind.OTHER, path='', size=0)
+    path = raw.get('path')
+    size = raw.get('size')
+    if path is None or size is None:
+        raise KeyError('path' if path is None else 'size')
+    return _ClipReply(error=error, kind=_ClipKind.IMAGE, path=path, size=size)
+
+
 @result_handler(no_ui=True)
-def handle_result(args, answer, target_window_id, boss):
+def handle_result(args: list[str], answer, target_window_id, boss):
     """Runs on kitty's main thread, which draws every terminal -- so it never
     waits. Probing, reading and re-encoding a clipboard image (wl-paste,
     magick: seconds for a screenshot) happen in kitty-worker, and the path
@@ -167,7 +219,7 @@ def handle_result(args, answer, target_window_id, boss):
     if w is None:
         return
     confirm = '--confirm' in args[1:]
-    worker = getattr(boss, 'kitty_worker', None)
+    worker: _Worker | None = getattr(boss, 'kitty_worker', None)
 
     def paste(text):
         # Do not redirect to a newly focused pane while waiting or prompting.
@@ -187,13 +239,14 @@ def handle_result(args, answer, target_window_id, boss):
         else:
             paste(data)
 
-    def replied(reply):
-        if reply.get('error'):
-            boss.show_error('Paste failed', f'Could not read the clipboard: {reply["error"]}')
-        elif reply.get('kind') == 'image':
-            path = reply['path']
+    def replied(raw: _ClipWire, worker: _Worker):
+        reply = parse_clip_reply(raw)
+        if reply.error:
+            boss.show_error('Paste failed', f'Could not read the clipboard: {reply.error}')
+        elif reply.kind is _ClipKind.IMAGE:
+            path = reply.path
             if confirm:
-                ask('image', reply['size'], lambda: paste(shlex.quote(path)),
+                ask('image', reply.size, lambda: paste(shlex.quote(path)),
                     lambda: worker.delete(path))
             else:
                 paste(shlex.quote(path))
@@ -203,4 +256,4 @@ def handle_result(args, answer, target_window_id, boss):
     if worker is None:
         text()  # no worker, no image support; never block to provide it
     else:
-        worker.request({'op': 'clip'}, replied)
+        worker.request({'op': 'clip'}, lambda raw: replied(raw, worker))

@@ -36,6 +36,11 @@ def dotted(node):
     return ".".join(reversed(parts))
 
 
+def marked(line: str) -> bool:
+    """True if the source line contains the io-ok marker."""
+    return line.find("io-ok") >= 0
+
+
 def problems(path):
     src = open(path, encoding="utf-8").read()
     lines = src.splitlines()
@@ -43,7 +48,7 @@ def problems(path):
     def allowed(n):
         here = lines[n - 1] if n <= len(lines) else ""
         above = lines[n - 2].strip() if n >= 2 else ""
-        return "io-ok" in here or (above.startswith("#") and "io-ok" in above)
+        return marked(here) or (above.startswith("#") and marked(above))
 
     for node in ast.walk(ast.parse(src, path)):
         if isinstance(node, (ast.Import, ast.ImportFrom)):

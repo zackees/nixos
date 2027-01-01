@@ -18,17 +18,72 @@
 # OSC 7, which is always current. tab_bar.py's draw_title() does the same, so
 # a pane's label and its tab's label agree by construction.
 
+from dataclasses import dataclass
+from typing import Callable, Protocol, cast
+
 from kitty.boss import get_boss
 from kitty.tab_bar import load_custom_draw_tab_module
 from kitty.window_title_bar import WindowTitleFormatter
 
+
+class _WorkerClient(Protocol):
+    # The kitty-worker client members this module uses (system/kitty-worker).
+    listeners: list[Callable[[], None]]
+
+    def branch(self, wd: str) -> str: ...
+    def remote(self, wd: str) -> str: ...
+
+
+class _Closable(Protocol):
+    def close(self) -> None: ...
+
+
+class _Span(Protocol):
+    left: float
+    right: float
+
+
+class _LineSource(Protocol):
+    def line(self, y: int) -> str: ...
+
+
+class _TitleBar(Protocol):
+    # kitty's one-line Screen for a pane's title bar, as _clicked_url reads it.
+    geometry: _Span
+    cell_width: float
+    screen: _LineSource
+
+
+@dataclass(frozen=True)
+class _TabBarNames:
+    short_wd: Callable[[str], str]
+    pane_wd: Callable[[object], str]
+    pane_exe: Callable[[object], str]
+    shells: frozenset[str]
+    worker: _WorkerClient | None
+
+
+# pyrighter: edge -- tab_bar.py's namespace is untyped runpy output; these are
+# the names tab_bar.py defines for this module. A missing one is the same KeyError
+# as before; _worker may be None, which is what tab_bar.py stores when it has none.
+def parse_tab_bar(namespace: dict[str, object]) -> _TabBarNames:
+    return _TabBarNames(
+        short_wd=cast(Callable[[str], str], namespace['_short_wd']),
+        pane_wd=cast(Callable[[object], str], namespace['_pane_wd']),
+        pane_exe=cast(Callable[[object], str], namespace['_pane_exe']),
+        shells=cast(frozenset[str], namespace['SHELLS']),
+        worker=cast(_WorkerClient | None, namespace.get('_worker')),
+    )
+
+
 # Share the loaded tab module, including its foreground cache, rather than
 # executing a second copy with a separate cache and duplicate startup hooks.
 _tab_bar = load_custom_draw_tab_module()
-_short_wd = _tab_bar['_short_wd']
-_pane_wd = _tab_bar['_pane_wd']
-_pane_exe = _tab_bar['_pane_exe']
-SHELLS = _tab_bar['SHELLS']
+_tab = parse_tab_bar(_tab_bar)
+_short_wd = _tab.short_wd
+_pane_wd = _tab.pane_wd
+_pane_exe = _tab.pane_exe
+SHELLS = _tab.shells
 
 # Nerd Font branch glyph -- the same one starship draws in the prompt below.
 BRANCH_GLYPH = ''
@@ -47,35 +102,35 @@ URL_COLOUR = '_3daee9'
 _rendered_branches = {}
 
 
-def _branch(wd):
+def _branch(wd: str) -> str:
     """The git branch for `wd`, from kitty-worker's last reply ('' until then).
 
     Finding it means walking up for `.git` and reading HEAD -- filesystem
     work, which on this thread (kitty's main thread, drawing every terminal)
     froze them all whenever the disk was busy. kitty-worker does it instead.
     """
-    worker = _tab_bar.get('_worker')
+    worker = _tab.worker
     return worker.branch(wd) if worker is not None else ''
 
 
-def _remote(wd):
+def _remote(wd: str) -> str:
     """origin's https URL for `wd`, from kitty-worker's last reply ('' until then)."""
-    worker = _tab_bar.get('_worker')
+    worker = _tab.worker
     return worker.remote(wd) if worker is not None and hasattr(worker, 'remote') else ''
 
 
-def _url_label(url):
+def _url_label(url: str) -> str:
     return url.split('://', 1)[-1]
 
 
-def _clicked_url(window_id, x):
+def _clicked_url(window_id: int, x: float) -> str:
     """The URL under a title-bar click at pixel `x`, or ''.
 
     Reads the bar kitty actually drew (its one-line Screen), so alignment and
     the bell/activity prefix are accounted for without re-deriving them.
     """
     w = get_boss().window_id_map.get(window_id)
-    bar = getattr(w, '_title_bar_screen', None)
+    bar: _TitleBar | None = getattr(w, '_title_bar_screen', None)
     wd = _pane_wd(w) if w is not None else ''
     url = _remote(wd) if wd else ''
     if not url or bar is None:
@@ -110,7 +165,7 @@ def install_url_click():
             except Exception:
                 pass
 
-    handle.__wrapped__ = original
+    handle.__wrapped__ = original  # pyright: ignore[reportFunctionMemberAccess]  # kitty's reload unwraps this via getattr; functions take no declared attribute
     TabManager.handle_window_title_bar_mouse = handle
 
 
@@ -152,10 +207,11 @@ def install_branch_refresh():
     if (old := getattr(boss, 'pane_branch_refresh_timer', None)) is not None:
         remove_timer(old)
         boss.pane_branch_refresh_timer = None
-    if old_notifications := getattr(boss, 'pane_branch_notifications', None):
+    old_notifications: _Closable | None = getattr(boss, 'pane_branch_notifications', None)
+    if old_notifications:
         old_notifications.close()
         boss.pane_branch_notifications = None
-    worker = _tab_bar.get('_worker')
+    worker = _tab.worker
     if worker is not None:
         worker.listeners[:] = [f for f in worker.listeners
                                if getattr(f, '__name__', '') != '_scan_branch_titles']

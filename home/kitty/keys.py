@@ -215,7 +215,7 @@ def main():
     except Exception:
         try:
             input()
-        except (EOFError, KeyboardInterrupt):
+        except (EOFError, KeyboardInterrupt):  # pyright: ignore[reportKeyboardInterruptHandling]  # Ctrl-C at this fallback prompt is the intended way to close the sheet, not a lost interrupt
             pass
 
 

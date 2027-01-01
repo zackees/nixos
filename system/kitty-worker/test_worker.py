@@ -6,8 +6,8 @@ import unittest
 from unittest import mock
 
 _rps = types.ModuleType("running_process_service")
-_rps.ServiceSpec = lambda **kw: kw
-_rps.serve = lambda *a, **kw: None
+_rps.ServiceSpec = lambda **kw: kw  # pyright: ignore[reportAttributeAccessIssue]  # test stand-in for the native wheel
+_rps.serve = lambda *a, **kw: None  # pyright: ignore[reportAttributeAccessIssue]  # test stand-in for the native wheel
 sys.modules.setdefault("running_process_service", _rps)
 
 os.environ.setdefault("XDG_RUNTIME_DIR", "/tmp")
@@ -45,7 +45,7 @@ class GroupMembersTest(unittest.TestCase):
              mock.patch.object(worker, "remote", return_value=""):
             reply = worker.panes({"panes": [{"pid": 100, "pgid": 100, "osc7": "/tmp"}]})
         self.assertEqual(reply["groups"], {"100": [100, 200]})
-        self.assertEqual(reply["procs"]["200"]["resurrect_token"], "tok-pane-1")
+        self.assertEqual(reply["procs"]["200"].get("resurrect_token"), "tok-pane-1")
 
 
 if __name__ == "__main__":

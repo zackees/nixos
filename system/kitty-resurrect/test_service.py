@@ -11,11 +11,25 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
-    sys.path.insert(0, HERE)
+    sys.path.insert(0, HERE)  # pyright: ignore[reportSysPathMutation]  # deliberate: service.py imports its siblings by bare name, as at runtime
+
+
+def _json_object(text: str) -> dict[str, object]:
+    """A JSON reply the test expects to be an object, as service.py's D-Bus methods return."""
+    decoded = cast(object, json.loads(text))   # json.loads is Any; the shape is checked below
+    assert isinstance(decoded, dict), decoded
+    return cast(dict[str, object], decoded)
+
+
+def _stub_attr(module: types.ModuleType, name: str, value: object) -> None:
+    """Give a stub module one attribute. A ModuleType has no static slot for the
+    names these stubs define, so they are attached by name."""
+    setattr(module, name, value)
 
 
 def _install_stubs():
@@ -45,14 +59,14 @@ def _install_stubs():
                 return fn
             return dec
 
-        dbus_mod.DBusException = DBusException
-        dbus_mod.SessionBus = mock.MagicMock
-        dbus_mod.Interface = mock.MagicMock
-        dbus_mod.service = dbus_service
-        dbus_service.BusName = BusName
-        dbus_service.Object = Object
-        dbus_service.method = method
-        dbus_glib.DBusGMainLoop = mock.MagicMock()
+        _stub_attr(dbus_mod, "DBusException", DBusException)
+        _stub_attr(dbus_mod, "SessionBus", mock.MagicMock)
+        _stub_attr(dbus_mod, "Interface", mock.MagicMock)
+        _stub_attr(dbus_mod, "service", dbus_service)
+        _stub_attr(dbus_service, "BusName", BusName)
+        _stub_attr(dbus_service, "Object", Object)
+        _stub_attr(dbus_service, "method", method)
+        _stub_attr(dbus_glib, "DBusGMainLoop", mock.MagicMock())
 
         sys.modules["dbus"] = dbus_mod
         sys.modules["dbus.service"] = dbus_service
@@ -87,19 +101,20 @@ def _install_stubs():
             def signal_add(*a, **kw):
                 return 4
 
-        repo.GLib = FakeGLib
-        repo.GLibUnix = FakeGLibUnix
-        gi.repository = repo
+        _stub_attr(repo, "GLib", FakeGLib)
+        _stub_attr(repo, "GLibUnix", FakeGLibUnix)
+        _stub_attr(gi, "repository", repo)
         sys.modules["gi"] = gi
         sys.modules["gi.repository"] = repo
 
 
 class ServiceTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        self.state = self.root / "state" / "kitty-resurrect"
-        self.runtime = self.root / "runtime"
+        # setUp creates every attribute below before any test method runs.
+        self.tmp = tempfile.TemporaryDirectory()  # pyright: ignore[reportUninitializedInstanceVariable]  # set in setUp, before each test
+        self.root = Path(self.tmp.name)  # pyright: ignore[reportUninitializedInstanceVariable]  # set in setUp, before each test
+        self.state = self.root / "state" / "kitty-resurrect"  # pyright: ignore[reportUninitializedInstanceVariable]  # set in setUp, before each test
+        self.runtime = self.root / "runtime"  # pyright: ignore[reportUninitializedInstanceVariable]  # set in setUp, before each test
         self.state.mkdir(parents=True)
         self.runtime.mkdir(parents=True)
         os.environ["XDG_RUNTIME_DIR"] = str(self.runtime)
@@ -108,7 +123,7 @@ class ServiceTests(unittest.TestCase):
         if "service" in sys.modules:
             del sys.modules["service"]
         import service as svc_mod
-        self.svc_mod = svc_mod
+        self.svc_mod = svc_mod  # pyright: ignore[reportUninitializedInstanceVariable]  # each test swaps in a fresh service module after the stubs exist
         self.svc_mod.STATE = self.state
         self.svc_mod.RUNTIME = self.runtime
         self.svc_mod.GUARD = self.state / "guard.json"
@@ -131,7 +146,10 @@ class ServiceTests(unittest.TestCase):
             timers.append(("ms", ms, fn, args))
             return tid
 
-        self.svc_mod.log = lambda *a: logs.append(" ".join(str(x) for x in a))
+        log_patch = mock.patch.object(self.svc_mod, "log",
+                                      new=lambda *a: logs.append(" ".join(str(x) for x in a)))
+        log_patch.start()
+        self.addCleanup(log_patch.stop)
         with mock.patch.object(self.svc_mod.GLib, "timeout_add_seconds", side_effect=fake_timeout_s), \
              mock.patch.object(self.svc_mod.GLib, "timeout_add", side_effect=fake_timeout_ms), \
              mock.patch.object(self.svc_mod, "session_token", return_value="boot:1"):
@@ -207,16 +225,20 @@ class ServiceTests(unittest.TestCase):
             # Claim both windows (window 1 resolved via cwd-map to Desktop_5; window 2 '~' is unplaced)
             tags = list(svc.pending.keys())
             self.assertEqual(len(tags), 2)
-            p0 = json.loads(svc.Claim("{w0}", tags[0]))
-            p1 = json.loads(svc.Claim("{w1}", tags[1]))
+            p0 = _json_object(svc.Claim("{w0}", tags[0]))
+            p1 = _json_object(svc.Claim("{w1}", tags[1]))
             self.assertEqual(p0.get("desktops"), ["Desktop_5"])
             self.assertEqual(p1, {})
+            assert svc.pacer is not None, "the restore opened a pacer"
             svc.pacer.waiting.clear()   # all opened
+            assert svc.finish_restore is not None, "the restore registered its finisher"
             svc.finish_restore()
 
         last = svc.ledger.attempts[-1]
-        self.assertNotEqual(last["reason"], "all-claimed", "must not report plain all-claimed when windows went unplaced")
-        self.assertIn("unplaced=1", last["reason"])
+        reason = last.get("reason")
+        assert reason is not None, "the finished attempt records its reason"
+        self.assertNotEqual(reason, "all-claimed", "must not report plain all-claimed when windows went unplaced")
+        self.assertIn("unplaced=1", reason)
         self.assertEqual(last["outcome"], "degraded")
 
     def test_finish_unpins_unclaimed_tags(self):
@@ -235,7 +257,9 @@ class ServiceTests(unittest.TestCase):
             svc.restore(target, retire_after=True, attempt=1)
             tags = list(svc.pending.keys())
             # Nobody claims them -> timeout fires
+            assert svc.pacer is not None, "the restore opened a pacer"
             svc.pacer.waiting.clear()   # all opened
+            assert svc.finish_restore is not None, "the restore registered its finisher"
             svc.finish_restore()
 
         unpin_text = (self.runtime / "kitty-resurrect-unpin").read_text()
@@ -246,7 +270,7 @@ class ServiceTests(unittest.TestCase):
         svc, _timers, _logs = self._make_service()
         svc.kwin_script_loaded = lambda: True
         svc.kwin_virtual_desktops = lambda: [{"id": "Desktop_1", "name": "Main"}]
-        status = json.loads(svc.Status())
+        status = _json_object(svc.Status())
         self.assertIn("script_loaded", status)
         self.assertTrue(status["script_loaded"])
         self.assertIn("virtual_desktops", status)

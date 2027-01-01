@@ -11,16 +11,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # pyright: ignore[reportSysPathMutation]  # deliberate: these are sibling scripts, not a package
 import safeguards as sg  # noqa: E402
 
 
 class Base(unittest.TestCase):
+    # unittest builds each test's fixtures in setUp, never in __init__.
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.dir = Path(self.tmp.name)
-        self.path = self.dir / "guard.json"
-        self.logs = []
+        self.tmp = tempfile.TemporaryDirectory()  # pyright: ignore[reportUninitializedInstanceVariable]  # set in setUp, per test
+        self.dir = Path(self.tmp.name)  # pyright: ignore[reportUninitializedInstanceVariable]  # set in setUp, per test
+        self.path = self.dir / "guard.json"  # pyright: ignore[reportUninitializedInstanceVariable]  # set in setUp, per test
+        self.logs = []  # pyright: ignore[reportUninitializedInstanceVariable]  # set in setUp, per test
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -110,7 +111,7 @@ class CircuitBreaker(Base):
 
 
 class OutputStability(Base):
-    good = [{"name": "DP-1", "width": 2560, "height": 1440}]
+    good: list[sg.Output] = [{"name": "DP-1", "width": 2560, "height": 1440}]
 
     def test_healthy(self):
         self.assertIsNone(sg.outputs_unhealthy(self.good, True, changed=0, now=100))
@@ -126,7 +127,7 @@ class OutputStability(Base):
         self.assertEqual(sg.outputs_unhealthy([], True, 0, 100), "no-outputs")
 
     def test_zero_geometry(self):
-        bad = [{"name": "DP-1", "width": 0, "height": 0}]
+        bad: list[sg.Output] = [{"name": "DP-1", "width": 0, "height": 0}]
         self.assertEqual(sg.outputs_unhealthy(bad, True, 0, 100), "output-degraded")
 
     def test_recent_change(self):

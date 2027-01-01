@@ -38,6 +38,8 @@ import re
 import subprocess
 import sys
 import tempfile
+from enum import Enum
+from typing import NotRequired, TypedDict, cast
 
 from running_process_service import ServiceSpec, serve
 
@@ -51,19 +53,109 @@ BRANCH_MAX = 22
 SPEC = ServiceSpec(name="kitty-worker", version="2", payload_protocol=0xF0B7)
 
 
-def proc(pid):
-    info = {}
+# The wire records named in the protocol above. kitty_async.py keeps its own copies.
+class PaneIn(TypedDict, total=False):
+    pid: int
+    pgid: int
+    osc7: str
+
+
+class Request(TypedDict, total=False):
+    op: str
+    panes: list[PaneIn]
+    path: str
+    text: str
+
+
+class ProcInfo(TypedDict):
+    cmdline: list[str]
+    cwd: str
+    exe: str
+    resurrect_token: NotRequired[str]
+
+
+class PanesReply(TypedDict):
+    op: str
+    procs: dict[str, ProcInfo]
+    groups: dict[str, list[int]]
+    branches: dict[str, str]
+    remotes: dict[str, str]
+
+
+class ReadReply(TypedDict):
+    op: str
+    path: str
+    text: str | None
+
+
+class ClipReply(TypedDict):
+    op: str
+    kind: str
+    path: NotRequired[str]
+    size: NotRequired[int]
+
+
+class OpError(TypedDict):
+    op: str | None
+    error: str
+
+
+class FatalError(TypedDict):
+    error: str
+
+
+class Op(Enum):
+    """The request kinds in the protocol; parse_op() maps a wire string to one."""
+    PANES = 1
+    READ = 2
+    WRITE = 3
+    UNLINK = 4
+    CLIP = 5
+
+
+_WIRE_OPS = {"panes": Op.PANES, "read": Op.READ, "write": Op.WRITE,
+             "unlink": Op.UNLINK, "clip": Op.CLIP}
+
+
+def parse_op(op: str | None) -> Op | None:
+    """The request kind for a wire op, or None for one this worker does not know."""
+    return _WIRE_OPS.get(op) if op is not None else None
+
+
+def parse_request(payload: bytes) -> Request:
+    """The one place a request is parsed. Handlers read its fields by key.
+
+    A payload that is not an object, or that lacks a field its handler needs,
+    fails inside that handler (AttributeError, KeyError), which handle() answers
+    with an error reply as before.
+    """
+    raw: object = json.loads(payload)
+    # JSON object keys are always strings; each handler checks the values it reads.
+    return cast(Request, raw)
+
+
+def required(value: str | None, key: str) -> str:
+    """A request field the handler cannot do without: missing raises KeyError, as a dict lookup does."""
+    if value is None:
+        raise KeyError(key)
+    return value
+
+
+def proc(pid: int) -> ProcInfo | None:
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
-            info["cmdline"] = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+            cmdline = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
     except OSError:
         return None
-    for key in ("cwd", "exe"):
-        try:
-            info[key] = os.readlink(f"/proc/{pid}/{key}")
-        except OSError:
-            info[key] = ""
-    return info
+    try:
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        cwd = ""
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        exe = ""
+    return {"cmdline": cmdline, "cwd": cwd, "exe": exe}
 
 
 def git_head(wd):
@@ -212,13 +304,16 @@ def group_members(pgid, limit=16):
     return members
 
 
-def panes(msg):
-    procs, groups, dirs = {}, {}, set()
+def panes(msg: Request) -> PanesReply:
+    procs: dict[str, ProcInfo] = {}
+    groups: dict[str, list[int]] = {}
+    dirs: set[str] = set()
     for p in msg.get("panes", []):
         pgid = p.get("pgid")
-        pids = set()
-        if isinstance(p.get("pid"), int) and p["pid"] > 0:
-            pids.add(p["pid"])
+        pids: set[int] = set()
+        pid_in = p.get("pid")
+        if isinstance(pid_in, int) and pid_in > 0:
+            pids.add(pid_in)
         if isinstance(pgid, int) and pgid > 0:
             if str(pgid) not in groups:
                 groups[str(pgid)] = group_members(pgid)
@@ -234,8 +329,9 @@ def panes(msg):
                     procs[str(pid)] = info
                     if info["cwd"]:
                         dirs.add(info["cwd"])
-        if p.get("osc7"):
-            dirs.add(p["osc7"])
+        osc7 = p.get("osc7")
+        if osc7:
+            dirs.add(osc7)
     # Drop any member whose proc() read raced with exit.
     groups = {k: [m for m in v if str(m) in procs] for k, v in groups.items()}
     return {"op": "panes", "procs": procs, "groups": groups,
@@ -243,23 +339,24 @@ def panes(msg):
             "remotes": {d: remote(d) for d in dirs}}
 
 
-def read(msg):
-    path = os.path.abspath(msg["path"])
-    text = None
+def read(msg: Request) -> ReadReply:
+    requested = required(msg.get("path"), "path")
+    path = os.path.abspath(requested)
+    text: str | None = None
     if path.startswith(WRITABLE):
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read(1 << 20)
         except OSError:
             pass
-    return {"op": "read", "path": msg["path"], "text": text}
+    return {"op": "read", "path": requested, "text": text}
 
 
-def write(msg):
-    path = os.path.abspath(msg["path"])
+def write(msg: Request, kind: Op) -> None:
+    path = os.path.abspath(required(msg.get("path"), "path"))
     if not path.startswith(WRITABLE):
         return
-    if msg["op"] == "unlink":
+    if kind is Op.UNLINK:
         try:
             os.unlink(path)
         except OSError:
@@ -269,7 +366,7 @@ def write(msg):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
     try:
         with os.fdopen(fd, "w") as f:
-            f.write(msg["text"])
+            f.write(required(msg.get("text"), "text"))
         os.replace(tmp, path)
     except OSError:
         try:
@@ -278,9 +375,9 @@ def write(msg):
             pass
 
 
-def clip(msg):
+def clip(msg: Request) -> ClipReply:
     types = subprocess.run(["wl-paste", "--list-types"], capture_output=True,
-                           text=True, timeout=5).stdout.split()
+                           encoding="utf-8", errors="replace", timeout=5).stdout.split()
     for mime, ext in IMAGE_TYPES:
         if mime not in types:
             continue
@@ -304,24 +401,28 @@ def clip(msg):
     return {"op": "clip", "kind": "text"}
 
 
-def handle(payload):
+def handle(payload: bytes) -> bytes:
     try:
-        msg = json.loads(payload)
+        msg = parse_request(payload)
         op = msg.get("op")
-        if op in ("write", "unlink"):
-            write(msg)
+        kind = parse_op(op)
+        if kind in (Op.WRITE, Op.UNLINK):
+            write(msg, kind)
             return b"{}"
-        reply = {"panes": panes, "read": read, "clip": clip}.get(op)
+        reply = {Op.PANES: panes, Op.READ: read, Op.CLIP: clip}.get(kind) if kind is not None else None
         if reply is None:
-            return json.dumps({"op": op, "error": "unknown op"}).encode()
+            unknown: OpError = {"op": op, "error": "unknown op"}
+            return json.dumps(unknown).encode()
         try:
             out = reply(msg)
         except (OSError, subprocess.SubprocessError) as e:
-            out = {"op": op, "error": str(e)}
+            failed: OpError = {"op": op, "error": str(e)}
+            out = failed
         return json.dumps(out).encode()
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         print(f"kitty-worker: {type(e).__name__}: {e}", file=sys.stderr)
-        return json.dumps({"error": f"{type(e).__name__}: {e}"}).encode()
+        fatal: FatalError = {"error": f"{type(e).__name__}: {e}"}
+        return json.dumps(fatal).encode()
 
 
 def main():

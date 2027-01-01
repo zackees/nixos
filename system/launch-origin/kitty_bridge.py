@@ -9,6 +9,23 @@ import json
 import os
 from pathlib import Path
 import time
+from typing import Protocol, TypedDict
+
+
+class _WindowEntry(TypedDict):
+    title: str
+    panes: list[int]
+
+
+class _Publication(TypedDict):
+    start: str
+    time: float
+    windows: list[_WindowEntry]
+
+
+class _Worker(Protocol):
+    # The kitty-worker client method this helper uses (system/kitty-worker).
+    def write(self, path: Path, text: str) -> None: ...
 
 
 def install():
@@ -29,7 +46,7 @@ def install():
 
     def publish(_timer_id):
         try:
-            windows = []
+            windows: list[_WindowEntry] = []
             for os_id, manager in boss.os_window_map.items():
                 panes = [w.id for tab in manager.tabs for w in tab.windows]
                 # A fixed CLI title can bypass kitty's C-side title cache.
@@ -37,11 +54,11 @@ def install():
                 # a different explicit OS title simply will not match KWin.
                 active = manager.active_window
                 title = get_os_window_title(os_id) or (active.title if active else "")
-                windows.append(dict(title=title, panes=panes))
-            worker = getattr(boss, "kitty_worker", None)
+                windows.append(_WindowEntry(title=title, panes=panes))
+            worker: _Worker | None = getattr(boss, "kitty_worker", None)
             if worker is not None:
                 worker.write(path, json.dumps(
-                    dict(start=start, time=time.monotonic(), windows=windows)))
+                    _Publication(start=start, time=time.monotonic(), windows=windows)))
         except Exception:
             pass  # A placement helper must never prevent terminal rendering.
 

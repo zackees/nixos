@@ -27,12 +27,14 @@ import json
 import os
 import sys
 from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Callable, NotRequired, TypedDict, cast
 
 # The running-process wheel packaged by system/kitty-worker.nix, pinned to the
 # release worker.py names. Importing it loads the native extension only.
 _SITE = "/run/current-system/sw/share/kitty-worker/site"
 if _SITE not in sys.path:
-    sys.path.insert(0, _SITE)
+    sys.path.insert(0, _SITE)  # pyright: ignore[reportSysPathMutation]  # deliberate: the wheel is not on the default path
 # io-ok: one import at module load (kitty start / SIGUSR1), not on a timer or draw
 import running_process_service as rps
 
@@ -57,6 +59,65 @@ SPEC = rps.ServiceSpec(
 )
 
 _RAYON = "RAYON_NUM_THREADS"
+# True while connect() holds RAYON_NUM_THREADS at 1 that it set itself.
+_rayon_capped = False
+
+
+# The worker's wire records: the same messages worker.py names, kept apart
+# because the two files do not import each other.
+class ProcInfo(TypedDict):
+    cmdline: list[str]
+    cwd: str
+    exe: str
+    resurrect_token: NotRequired[str]
+
+
+class PaneIn(TypedDict):
+    pid: int
+    pgid: int
+    osc7: str
+
+
+class PanesOut(TypedDict):
+    op: str
+    panes: list[PaneIn]
+
+
+class PathOut(TypedDict):
+    op: str
+    path: str
+
+
+class WriteOut(TypedDict):
+    op: str
+    path: str
+    text: str
+
+
+class Reply(TypedDict, total=False):
+    # One record for every reply: each callback reads only the keys its request returns.
+    op: str
+    procs: dict[str, ProcInfo]
+    groups: dict[str, list[int]]
+    branches: dict[str, str]
+    remotes: dict[str, str]
+    path: str
+    text: str | None
+    error: str
+
+
+@dataclass(frozen=True)
+class _Swap:
+    """A kitty.child function name and the value to set it to (or restore it to)."""
+    name: str
+    value: object
+
+
+def parse_reply(payload: bytes) -> Reply:
+    """The one place a worker reply is parsed; callbacks read it by key."""
+    raw: object = json.loads(payload)
+    # JSON object keys are always strings; each callback checks the values it reads.
+    return cast(Reply, raw)
 
 
 def connect():
@@ -66,38 +127,38 @@ def connect():
     variable. _release_rayon() drops it again at the first reply, so shells
     kitty starts do not inherit it and build single-threaded.
     """
+    global _rayon_capped
     if _RAYON not in os.environ:
         os.environ[_RAYON] = "1"
-        connect.capped = True
+        _rayon_capped = True
     return rps.ServiceClient.connect(SPEC, queue_depth=256)
 
 
-connect.capped = False
-
-
 def _release_rayon():
-    if connect.capped:
-        connect.capped = False
+    global _rayon_capped
+    if _rayon_capped:
+        _rayon_capped = False
         os.environ.pop(_RAYON, None)
 
 
 class Client:
     def __init__(self, boss, service=None):
         self.boss = boss
-        self.procs = {}       # pid -> {cmdline, cwd, exe, resurrect_token?}, from the last reply
-        self.groups = {}      # pgid -> [pids in pgid], from the last reply
-        self.branches = {}    # dir -> branch
-        self.remotes = {}     # dir -> origin's https URL
-        self.files = {}       # path -> text (None: missing), from read()
-        self.listeners = []
-        self.pending = {}     # request id -> callback(reply)
+        self.procs: dict[int, ProcInfo] = {}  # pid -> {cmdline, cwd, exe, resurrect_token?}, from the last reply
+        self.groups: dict[int, list[int]] = {}  # pgid -> [pids in pgid], from the last reply
+        self.branches: dict[str, str] = {}    # dir -> branch
+        self.remotes: dict[str, str] = {}     # dir -> origin's https URL
+        self.files: dict[str, str | None] = {}  # path -> text (None: missing), from read()
+        self.listeners: list[Callable[[], None]] = []
+        self.pending: dict[int, Callable[[Reply], None]] = {}  # request id -> callback(reply)
+        self._panes_arrived = False
         self.spec = SPEC      # what self.service was opened with; see install()
         self.service = service or connect()
 
     def close(self):
         self.service.close()
 
-    def send(self, msg, on_reply=None):
+    def send(self, msg: PanesOut | PathOut | WriteOut, on_reply: Callable[[Reply], None] | None = None):
         try:
             rid = self.service.send(json.dumps(msg).encode())
         except (rps.ServiceUnavailable, rps.QueueFull):
@@ -113,7 +174,7 @@ class Client:
     def delete(self, path):
         self.send({"op": "unlink", "path": str(path)})
 
-    def request(self, msg, callback):
+    def request(self, msg: PanesOut | PathOut | WriteOut, callback: Callable[[Reply], None]):
         self.send(msg, callback)
 
     def read(self, path):
@@ -125,10 +186,12 @@ class Client:
     def remote(self, wd):
         return self.remotes.get(wd, "")
 
-    def _on_read(self, msg):
-        self.files[msg.get("path")] = msg.get("text")
+    def _on_read(self, msg: Reply):
+        path = msg.get("path")
+        if path is not None:
+            self.files[path] = msg.get("text")
 
-    def _on_panes(self, msg):
+    def _on_panes(self, msg: Reply):
         self.procs = {int(k): v for k, v in msg.get("procs", {}).items()}
         self.groups = {int(k): v for k, v in msg.get("groups", {}).items()}
         self.branches.update(msg.get("branches", {}))
@@ -140,7 +203,7 @@ class Client:
 
     def request_panes(self, _timer_id=None):
         from kitty.window import path_from_osc7_url
-        panes = []
+        panes: list[PaneIn] = []
         for w in list(self.boss.window_id_map.values()):
             child = w.child
             try:
@@ -163,7 +226,7 @@ class Client:
             if callback is None or reply.payload is None:
                 continue  # fire-and-forget ack, or the connection dropped
             try:
-                callback(json.loads(reply.payload))
+                callback(parse_reply(reply.payload))
             except Exception:
                 pass
         if self._panes_arrived:
@@ -187,38 +250,59 @@ class Client:
         procs = self.procs
         groups = self.groups
 
-        def field(pid, key):
+        def cmdline_of_pid(pid: int) -> list[str]:
             info = procs.get(pid)
-            if info is None or not info.get(key):
-                raise OSError(f"kitty-worker has no {key} for {pid}")
-            return info[key]
+            if info is None or not info["cmdline"]:
+                raise OSError(f"kitty-worker has no cmdline for {pid}")
+            return info["cmdline"]
 
-        def members(pgid):
+        def cwd_of_process(pid: int) -> str:
+            info = procs.get(pid)
+            if info is None or not info["cwd"]:
+                raise OSError(f"kitty-worker has no cwd for {pid}")
+            return info["cwd"]
+
+        def abspath_of_exe(pid: int) -> str:
+            info = procs.get(pid)
+            if info is None or not info["exe"]:
+                raise OSError(f"kitty-worker has no exe for {pid}")
+            return info["exe"]
+
+        def environ_of_process(pid: int) -> str:
+            # The worker never sends an environ, so every lookup fails here and
+            # kitty falls back to what it holds in memory.
+            raise OSError(f"kitty-worker has no environ for {pid}")
+
+        def members(pgid: int) -> list[int]:
             pids = groups.get(pgid)
             if pids:
                 return pids
             return [pgid] if pgid in procs else []
 
-        class GroupMap(dict):
-            def __missing__(self, pgid):
+        class GroupMap(dict[int, list[int]]):
+            def __missing__(self, pgid: int) -> list[int]:
                 return members(pgid)
 
-        swap = {
-            "cmdline_of_pid": lambda pid: field(pid, "cmdline"),
-            "cwd_of_process": lambda pid: field(pid, "cwd"),
-            "abspath_of_exe": lambda pid: field(pid, "exe"),
-            "environ_of_process": lambda pid: field(pid, "environ"),
-            "process_group_map": GroupMap,
-            "processes_in_group": members,
-        }
-        saved = {k: getattr(kc, k) for k in swap if hasattr(kc, k)}
-        for k in saved:
-            setattr(kc, k, swap[k])
+        swap = [
+            _Swap("cmdline_of_pid", cmdline_of_pid),
+            _Swap("cwd_of_process", cwd_of_process),
+            _Swap("abspath_of_exe", abspath_of_exe),
+            _Swap("environ_of_process", environ_of_process),
+            _Swap("process_group_map", GroupMap),
+            _Swap("processes_in_group", members),
+        ]
+        saved: list[_Swap] = []
+        for s in swap:
+            if hasattr(kc, s.name):
+                # kitty.child is a plain module with no stubs for these names; the value is only kept to restore.
+                original = cast(object, getattr(kc, s.name))
+                saved.append(_Swap(s.name, original))
+                setattr(kc, s.name, s.value)
         try:
             yield
         finally:
-            for k, v in saved.items():
-                setattr(kc, k, v)
+            for s in saved:
+                setattr(kc, s.name, s.value)
 
 
 def get():
@@ -232,22 +316,25 @@ def install():
     boss = get_boss()
     if boss is None:
         return None
-    old = getattr(boss, "kitty_worker", None)
+    old: Client | None = getattr(boss, "kitty_worker", None)
     for name in ("kitty_worker_poll_timer", "kitty_worker_panes_timer"):
         if (t := getattr(boss, name, None)) is not None:
             remove_timer(t)
     # Keep the live connection across a reload (an older Client, from before
     # the move to running-process, has none and is replaced). One opened with
     # different settings is replaced too, or an open kitty would keep them.
-    service = getattr(old, "service", None)
+    service: rps.ServiceClient | None = getattr(old, "service", None)
     if getattr(old, "spec", None) != SPEC:
         service = None
     client = Client(boss, service)
     if old is not None:
         # Keep what is known across a reload; listeners re-register themselves.
         client.procs, client.branches, client.files = old.procs, old.branches, old.files
-        client.groups = getattr(old, "groups", {})
-        client.remotes = getattr(old, "remotes", {})
+        # An older Client may predate these attributes; the getattr defaults cover that.
+        groups: dict[int, list[int]] = getattr(old, "groups", {})
+        remotes: dict[str, str] = getattr(old, "remotes", {})
+        client.groups = groups
+        client.remotes = remotes
         if service is not None:
             client.pending = old.pending
         elif hasattr(old, "close"):

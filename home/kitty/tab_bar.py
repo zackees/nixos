@@ -3,9 +3,24 @@
 import os
 import runpy
 from time import monotonic
+from typing import Callable, ContextManager, Protocol, Sized, cast
 
 from kitty.tab_bar import as_rgb, draw_tab_with_powerline
 from kitty.window_title_bar import clear_caches as clear_pane_title_cache
+
+
+class _WorkerClient(Protocol):
+    # The kitty-worker client members this module uses (system/kitty-worker).
+    procs: Sized
+
+    def offline(self) -> ContextManager[None]: ...
+
+
+# pyrighter: edge -- runpy returns each module's namespace untyped; this is
+# where its 'install' hook is given the type the module defines for it.
+def parse_install_hook(namespace: dict[str, object]) -> Callable[[], object]:
+    return cast(Callable[[], object], namespace['install'])
+
 
 # Kitty reloads this module on SIGUSR1 but does not invalidate the custom pane
 # title module itself. Invalidate it here so both title renderers reload together.
@@ -15,10 +30,10 @@ clear_pane_title_cache()
 # /proc or the disk on kitty's main thread, which draws every terminal (see
 # system/kitty-worker). Reloaded with this module on SIGUSR1.
 _worker_client = '/run/current-system/sw/share/kitty-worker/kitty_async.py'
-_worker = None
+_worker: _WorkerClient | None = None
 if os.path.isfile(_worker_client):  # io-ok: module load, not a timer or draw
     try:
-        _worker = runpy.run_path(_worker_client)['install']()
+        _worker = cast(_WorkerClient | None, parse_install_hook(runpy.run_path(_worker_client))())
     except Exception:
         _worker = None  # Without it labels go stale; terminals still draw.
 
@@ -27,7 +42,7 @@ if os.path.isfile(_worker_client):  # io-ok: module load, not a timer or draw
 _origin_bridge = '/run/current-system/sw/share/launch-origin/kitty_bridge.py'
 if os.path.isfile(_origin_bridge):  # io-ok: module load
     try:
-        runpy.run_path(_origin_bridge)['install']()
+        parse_install_hook(runpy.run_path(_origin_bridge))()
     except Exception:
         pass  # An optional placement helper must not break the tab bar.
 
@@ -36,7 +51,7 @@ if os.path.isfile(_origin_bridge):  # io-ok: module load
 _resurrect = '/run/current-system/sw/share/kitty-resurrect/kitty_snapshot.py'
 if os.path.isfile(_resurrect):  # io-ok: module load
     try:
-        runpy.run_path(_resurrect)['install']()
+        parse_install_hook(runpy.run_path(_resurrect))()
     except Exception:
         pass  # Crash recovery must not break the tab bar either.
 
@@ -138,7 +153,7 @@ def draw_title(data):
     Falls back to `{title}` when kitty has no cwd for the window: ssh, a pager
     launched with `launch`, or any child that never reported one.
     """
-    tab = data['tab']
+    tab = data['tab']  # pyright: ignore[reportUntypedDictAccess]  # kitty's untyped eval-locals dict (load_custom_draw_title)
     # tab.active_wd is the foreground process's cwd (see _pane_wd); resolve
     # the active window and ask for the shell's directory instead.
     w = None
@@ -151,7 +166,7 @@ def draw_title(data):
     except Exception:
         wd = ''
     if not wd:
-        return data['title']
+        return data['title']  # pyright: ignore[reportUntypedDictAccess]  # kitty's untyped eval-locals dict (load_custom_draw_title)
     exe = _pane_exe(w)
     if exe and exe not in SHELLS:
         return '%s \u00b7 %s' % (_short_wd(wd), exe)
@@ -228,7 +243,7 @@ def _install_os_titles():
                 tab = manager.active_tab
                 # kitty-resurrect pins a restore tag as the title until KWin
                 # has placed the window; leave the title alone until then.
-                if tab is None or any(w.user_vars.get('kitty_resurrect')
+                if tab is None or any(w.user_vars.get('kitty_resurrect')  # pyright: ignore[reportUntypedDictAccess]  # kitty's untyped user_vars dict
                                       for t in manager.tabs for w in t.windows):
                     owned.pop(os_id, None)
                     continue
@@ -314,7 +329,7 @@ def _install_no_repeat_shortcuts():
         if ev.action == GLFW_REPEAT:
             try:
                 is_root = not self.keyboard_mode_stack
-                mode = self.keyboard_modes[''] if is_root else self.keyboard_mode_stack[-1]
+                mode = self.keyboard_modes[''] if is_root else self.keyboard_mode_stack[-1]  # pyright: ignore[reportUntypedDictAccess]  # kitty's untyped keyboard_modes dict, root mode key
                 key_action = get_shortcut(mode.keymap, ev)
                 if key_action is None and self.global_shortcuts_map:
                     key_action = get_shortcut(self.global_shortcuts_map, ev)
@@ -327,7 +342,7 @@ def _install_no_repeat_shortcuts():
                 pass
         return original(self, ev)
 
-    dispatch.__wrapped__ = original
+    dispatch.__wrapped__ = original  # pyright: ignore[reportFunctionMemberAccess]  # kitty's reload unwraps this via getattr; functions take no declared attribute
     Mappings.dispatch_possible_special_key = dispatch
 
 
@@ -335,12 +350,14 @@ def _install_offline_cwd():
     import kitty.boss as _boss_mod
     from kitty.window import CwdRequest
 
-    orig_fget = getattr(CwdRequest.cwd_of_child.fget, '__wrapped__',
-                        CwdRequest.cwd_of_child.fget)
+    getter = CwdRequest.cwd_of_child.fget
+    if getter is None:
+        raise RuntimeError('kitty CwdRequest.cwd_of_child has no getter')
+    orig_fget: Callable[[CwdRequest], str] = getattr(getter, '__wrapped__', getter)
 
     def cwd_of_child(self):
         boss = _boss_mod.get_boss()
-        worker = getattr(boss, 'kitty_worker', None) if boss is not None else None
+        worker: _WorkerClient | None = getattr(boss, 'kitty_worker', None) if boss is not None else None
         if worker is not None and worker.procs:
             with worker.offline():
                 ans = orig_fget(self)
@@ -352,21 +369,21 @@ def _install_offline_cwd():
                 return ''
         return orig_fget(self)
 
-    cwd_of_child.__wrapped__ = orig_fget
-    CwdRequest.cwd_of_child = property(cwd_of_child)
+    cwd_of_child.__wrapped__ = orig_fget  # pyright: ignore[reportFunctionMemberAccess]  # kitty's reload unwraps this via getattr; functions take no declared attribute
+    CwdRequest.cwd_of_child = property(cwd_of_child)  # pyright: ignore[reportAttributeAccessIssue]  # deliberate replacement of kitty's read-only property with the offline-aware getter
 
     orig_modify = getattr(CwdRequest.modify_argv_for_launch_with_cwd, '__wrapped__',
                           CwdRequest.modify_argv_for_launch_with_cwd)
 
     def modify_argv_for_launch_with_cwd(self, argv, env=None, hold_after_ssh=False):
         boss = _boss_mod.get_boss()
-        worker = getattr(boss, 'kitty_worker', None) if boss is not None else None
+        worker: _WorkerClient | None = getattr(boss, 'kitty_worker', None) if boss is not None else None
         if worker is not None and worker.procs:
             with worker.offline():
                 return orig_modify(self, argv, env, hold_after_ssh)
         return orig_modify(self, argv, env, hold_after_ssh)
 
-    modify_argv_for_launch_with_cwd.__wrapped__ = orig_modify
+    modify_argv_for_launch_with_cwd.__wrapped__ = orig_modify  # pyright: ignore[reportFunctionMemberAccess]  # kitty's reload unwraps this via getattr; functions take no declared attribute
     CwdRequest.modify_argv_for_launch_with_cwd = modify_argv_for_launch_with_cwd
 
 
