@@ -131,6 +131,11 @@ Re-authenticate to GitHub and clone the repo into place:
     gh auth login                       # HTTPS, paste the token
     mkdir -p ~/dev && gh repo clone zackees/nixos ~/dev/nixos
 
+Then the deadlines on the Talos Bar and the private records they open:
+
+    gh repo clone zackees/obligations ~/dev/obligations
+    gh repo clone ZachVorhies/business-plan-and-tax-strategy ~/dev/zachvorhies-tax-strategy
+
 KDE settings must be restored with Plasma stopped, or plasmashell overwrites
 them on the way out. The clean way:
 

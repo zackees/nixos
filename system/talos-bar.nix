@@ -37,6 +37,9 @@ in
     # because Qt reports a side monitor as primary.
     environment.TALOS_BAR_SCREEN = "HDMI-A-1";
     environment.DEADLINES_REPO = deadlinesRepo;
+    # Start with AI on a deadline: clud with its usual launch defaults. Arguments
+    # after -- go to the agent, so the deadline's prompt opens an interactive session.
+    environment.TALOS_BAR_AGENT_CMD = "clud --";
     serviceConfig = {
       ExecStart = "${talos-bar}/bin/talos-bar";
       Restart = "always";

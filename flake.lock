@@ -347,11 +347,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798787997,
-        "narHash": "sha256-+Ln9LGi+5T3U5m6gzhdHoriuxqVrn0EVEWf8ZzI6pZg=",
+        "lastModified": 1798794255,
+        "narHash": "sha256-nfpXU3i4wYeSadGLxkRW0/IGXJi4R7QhfPjsYIq6g3Y=",
         "ref": "refs/heads/main",
-        "rev": "1f3cb5d01c9cd81a5d9433d2c496a1434ac56d72",
-        "revCount": 87,
+        "rev": "763b2800b72f2507fcd2e55adf6b6cb449eae35f",
+        "revCount": 88,
         "type": "git",
         "url": "https://github.com/talos-hq/talos-bar"
       },
