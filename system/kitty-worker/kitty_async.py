@@ -47,9 +47,38 @@ SPEC = rps.ServiceSpec(
     # systemd supervises the worker; a client that finds it gone asks systemd
     # rather than starting a second, unsupervised copy.
     command=["/run/current-system/sw/bin/systemctl", "--user", "start", "kitty-worker.service"],
-    health_interval=2.0,
+    # A dead worker closes the socket, which the client sees at once; the probe
+    # only catches one that hangs. And it is not cheap: running-process before
+    # 794f1fbd maps the worker's 31 MB python into kitty and hashes it on a
+    # rayon pool of one thread per CPU. At 2 s that was 128 threads and 64% of
+    # a core inside kitty, at kitty's raised priority (2027-01-01).
+    health_interval=60.0,
     spawn_budget=(3, 30.0),
 )
+
+_RAYON = "RAYON_NUM_THREADS"
+
+
+def connect():
+    """A new service connection whose hashing stays on one thread.
+
+    rayon sizes its pool once per process, at the first probe, from this
+    variable. _release_rayon() drops it again at the first reply, so shells
+    kitty starts do not inherit it and build single-threaded.
+    """
+    if _RAYON not in os.environ:
+        os.environ[_RAYON] = "1"
+        connect.capped = True
+    return rps.ServiceClient.connect(SPEC, queue_depth=256)
+
+
+connect.capped = False
+
+
+def _release_rayon():
+    if connect.capped:
+        connect.capped = False
+        os.environ.pop(_RAYON, None)
 
 
 class Client:
@@ -62,7 +91,8 @@ class Client:
         self.files = {}       # path -> text (None: missing), from read()
         self.listeners = []
         self.pending = {}     # request id -> callback(reply)
-        self.service = service or rps.ServiceClient.connect(SPEC, queue_depth=256)
+        self.spec = SPEC      # what self.service was opened with; see install()
+        self.service = service or connect()
 
     def close(self):
         self.service.close()
@@ -128,6 +158,7 @@ class Client:
             reply = self.service.try_recv()
             if reply is None:
                 break
+            _release_rayon()
             callback = self.pending.pop(reply.request_id, None)
             if callback is None or reply.payload is None:
                 continue  # fire-and-forget ack, or the connection dropped
@@ -206,8 +237,11 @@ def install():
         if (t := getattr(boss, name, None)) is not None:
             remove_timer(t)
     # Keep the live connection across a reload (an older Client, from before
-    # the move to running-process, has none and is replaced).
+    # the move to running-process, has none and is replaced). One opened with
+    # different settings is replaced too, or an open kitty would keep them.
     service = getattr(old, "service", None)
+    if getattr(old, "spec", None) != SPEC:
+        service = None
     client = Client(boss, service)
     if old is not None:
         # Keep what is known across a reload; listeners re-register themselves.
