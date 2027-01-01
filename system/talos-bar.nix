@@ -1,4 +1,4 @@
-# Talos Bar is centered at the top, with Plasma desktop controls to its right.
+# Talos Bar is centered at the top and moves aside for Plasma's desktop controls.
 # The cross-platform Python/Qt bar docks on the primary screen through
 # layer-shell and starts automatically with the graphical session.
 #
