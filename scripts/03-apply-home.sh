@@ -38,7 +38,7 @@ say "dotfiles checkout + kitty symlinks"
 mkdir -p "$HOME/dotfiles/kitty" "$HOME/.config/kitty"
 cp -r "$REPO"/home/kitty/* "$HOME/dotfiles/kitty/"
 for f in kitty.conf tab_bar.py window_title_bar.py keys.py paste.py menu.py \
-         gpu_effects.py shaders; do
+         gpu_effects.py open-actions.conf shaders; do
   ln -sfn "$HOME/dotfiles/kitty/$f" "$HOME/.config/kitty/$f"
 done
 
