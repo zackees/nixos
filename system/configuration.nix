@@ -77,7 +77,7 @@ let
     node --test $src/main.test.mjs
     HOME=$TMPDIR python3 -B -m unittest discover -s $src -p 'test_*.py' -v
     mkdir -p $out/share/kitty-resurrect
-    cp $src/service.py $src/safeguards.py $src/watchdog.py $src/placement.py $src/journal.py $src/kitty_snapshot.py $src/main.js \
+    cp $src/service.py $src/safeguards.py $src/watchdog.py $src/placement.py $src/journal.py $src/pacing.py $src/kitty_snapshot.py $src/main.js \
       $out/share/kitty-resurrect/
   '';
   kittyResurrectCli = pkgs.writeShellApplication {

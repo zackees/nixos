@@ -34,6 +34,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib, GLibUnix
 
 import journal as jn
+import pacing as pc
 import placement as pl
 import safeguards as sg
 import watchdog as wd
@@ -44,7 +45,8 @@ PLUGIN = "nixos-kitty-resurrect"
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "kitty-resurrect"
 RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
 CLOSED_GRACE_MS = 30_000   # all windows gone this long with KWin alive = closed on purpose
-CLAIM_TIMEOUT_MS = 60_000   # how long restored windows have to appear
+PACE_TICK_MS = 250          # how often a restore looks whether to open the next window
+PACE_HOLD = 5               # s between looks while the session or outputs are unfit
 KEEP_RETIRED = 10
 GUARD = STATE / "guard.json"   # attempts + breaker, see safeguards.py
 WATCHDOG = STATE / "watchdog.json"   # the black-screen watchdog's own ledger
@@ -238,6 +240,7 @@ class Service(dbus.service.Object):
         self.orders_reply = None
         self.orders_timer = None
         self.finish_restore = None
+        self.pacer = None      # opens a restore's windows a few at a time
         self.journal = jn.Journal(STATE / "journal.json")
         self.durable = pl.DurablePlacementIndex(STATE / DURABLE_INDEX)
         self.clud_synced_hints = {}   # token -> (desktop_id, desktop_name, output_name, os_window_id)
@@ -308,6 +311,17 @@ class Service(dbus.service.Object):
                 if len(item) >= 3:
                     out.append({"position": int(item[0]), "id": str(item[1]), "name": str(item[2])})
             return out
+        except Exception:
+            return []
+
+    def current_desktops(self):
+        """Ids of the desktop that is showing, [] when KWin cannot say."""
+        try:
+            props = dbus.Interface(
+                self.bus.get_object("org.kde.KWin", "/VirtualDesktopManager"),
+                "org.freedesktop.DBus.Properties",
+            )
+            return [str(props.Get("org.kde.KWin.VirtualDesktopManager", "current"))]
         except Exception:
             return []
 
@@ -487,6 +501,8 @@ class Service(dbus.service.Object):
         # kitty drops the tag and the title follows the shell again.
         self.placed.add(tag)
         self._write_unpin()
+        if self.pacer:
+            self.pacer.placed(tag)
         if self.restoring and not self.pending and self.finish_restore and \
                 set(self.tag_window) <= self.placed:
             self.finish_restore()
@@ -848,8 +864,15 @@ class Service(dbus.service.Object):
         return read_json(target.with_name(target.name.replace("kitty-", "placement-", 1)), {})
 
     def lost_restore(self):
-        """Did an earlier session go down before its restore was finished?"""
-        return bool(self.journal.unfinished()) and self.journal.session != self.ledger.session
+        """Is there an interrupted restore to take up again?
+
+        After a new login, every window that never appeared. In the same one
+        (this service restarted, the kill switch was lifted) only windows
+        nothing was started for; the others may just be slow.
+        """
+        if self.journal.session != self.ledger.session:
+            return bool(self.journal.unfinished())
+        return bool(self.journal.unopened())
 
     # ── guarded automatic restore ──
     def unhealthy(self):
@@ -931,6 +954,47 @@ class Service(dbus.service.Object):
             self.ledger.finish("failed", time.time(), "kwin-restarted")
             log(sg.summary(len(self.ledger.attempts), sg.MAX_ATTEMPTS, "failed",
                            "kwin-restarted", None))
+        # Stop opening windows; the next attempt takes up what is left.
+        if self.restoring and self.finish_restore:
+            self.finish_restore(aborted=True)
+
+    def open_window(self, tag, path):
+        """Start one restored window."""
+        self.journal.launched(tag)
+        # A unit of its own: the kitty this starts must not live in this
+        # unit's cgroup, or restarting the service would kill every
+        # terminal. Named app-kitty@ like the dock's, so the template
+        # drop-in (terminal priority, system/configuration.nix) applies;
+        # a --scope could not carry that. A login shell gives it the
+        # PATH the dock's kitty gets.
+        subprocess.Popen(
+            ["systemd-run", "--user", "--quiet", "--slice=app.slice",
+             f"--unit=app-kitty@resurrect-{time.time_ns()}", "--",
+             "bash", "-lc", 'exec kitty --single-instance --session "$1"', "kitty", str(path)],
+            env=session_env(),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+
+    def pace(self, pacer, paths, finish):
+        """Timer: open the next window when it is time (pacing.py)."""
+        if self.finish_restore is not finish:
+            return False
+        if self.off():
+            finish(aborted=True)
+            return False
+        now = time.monotonic()
+        if pacer.ready(now):
+            why = self.unhealthy()
+            if why:
+                log(f"kitty-resurrect: {len(pacer.waiting)} window(s) wait: {why}")
+                pacer.hold(now, PACE_HOLD)
+            else:
+                tag = pacer.next(now)
+                self.open_window(tag, paths[tag])
+        if pacer.finished(now):
+            finish()
+            return False
+        return True
 
     def restore(self, target, retire_after, attempt=None):
         data = read_json(target, {}) if target else {}
@@ -945,9 +1009,15 @@ class Service(dbus.service.Object):
 
         windows = sorted(data.get("windows", []), key=lambda k: k["id"])
         work = [(k, places.get(str(k["id"])), 0) for k in windows]
+        keep = list(self.journal.pending)
         if retire_after:
             # Windows an interrupted restore never got to, with their places.
-            lost = self.journal.unfinished()
+            # Ones it did start may still be on their way if that was this
+            # same login and its kitty lives; an operator asking knows better.
+            every = target is not None or attempt is None or \
+                self.journal.session != self.ledger.session
+            lost = self.journal.unfinished() if every else self.journal.unopened()
+            keep = [] if every else self.journal.opened_tags()
             if lost:
                 log(f"kitty-resurrect: adding {len(lost)} window(s) from an interrupted restore")
                 work += lost
@@ -967,7 +1037,7 @@ class Service(dbus.service.Object):
         placed_fallback = 0
         unplaced_count = 0
 
-        entries, launches = [], []
+        entries, paths = [], {}
         for index, (k, place, tries) in enumerate(work):
             tag = f"kitty-resurrect:{stamp}:{index}"
             resolved, source = pl.resolve_window_placement(
@@ -985,30 +1055,22 @@ class Service(dbus.service.Object):
             path = sessions / f"{index}.kitty-session"
             path.write_text(tag_session(k["session"], tag))
             entries.append((tag, k, resolved, tries))
-            launches.append(path)
+            paths[tag] = path
         # On disk before the first window opens: see journal.py.
-        self.journal.begin(self.ledger.session, entries, keep=not retire_after)
-        for path in launches:
-            # A unit of its own: the kitty this starts must not live in this
-            # unit's cgroup, or restarting the service would kill every
-            # terminal. Named app-kitty@ like the dock's, so the template
-            # drop-in (terminal priority, system/configuration.nix) applies;
-            # a --scope could not carry that. A login shell gives it the
-            # PATH the dock's kitty gets.
-            subprocess.Popen(
-                ["systemd-run", "--user", "--quiet", "--slice=app.slice",
-                 f"--unit=app-kitty@resurrect-{time.time_ns()}", "--",
-                 "bash", "-lc", 'exec kitty --single-instance --session "$1"', "kitty", str(path)],
-                env=session_env(),
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True)
+        self.journal.begin(self.ledger.session, entries, keep=keep)
+        log(f"kitty-resurrect: opening {len(work)} window(s), {pc.WIDTH} at a time, sources={json.dumps(sources, sort_keys=True)}")
 
-        log(f"kitty-resurrect: launched {len(work)} window(s) sources={json.dumps(sources, sort_keys=True)}")
+        pacer = pc.Pacer(pc.visible_first(
+            paths, lambda t: (self.pending[t] or {}).get("desktops") or [], self.current_desktops()))
 
-        def finish():
+        def finish(aborted=False):
             if self.finish_restore is not finish:
                 return False   # already done, or a later restore took over
-            self.finish_restore = None
+            self.finish_restore = self.pacer = None
+            unopened = len(pacer.waiting)   # still in the journal
+            for tag in pacer.waiting:
+                self.pending.pop(tag, None)
+            aborted = aborted or bool(unopened)
             unclaimed = len(self.pending)
             if unclaimed:
                 log(f"{unclaimed} restored window(s) never claimed a place")
@@ -1017,7 +1079,10 @@ class Service(dbus.service.Object):
                 self.placed.update(self.pending.keys())
                 self._write_unpin()
 
-            if unclaimed > 0:
+            if aborted:
+                outcome = "stopped"
+                reason = f"unopened={unopened},unclaimed={unclaimed}"
+            elif unclaimed > 0:
                 outcome = "failed"
                 reason = f"unclaimed={unclaimed},unplaced={unplaced_count}" if unplaced_count else f"unclaimed={unclaimed}"
             elif unplaced_count > 0:
@@ -1036,6 +1101,7 @@ class Service(dbus.service.Object):
                 "total": len(work),
                 "claimed": self.claimed,
                 "unclaimed": unclaimed,
+                "unopened": unopened,
                 "placed": placed_direct,
                 "fallback": placed_fallback,
                 "unplaced": unplaced_count,
@@ -1050,6 +1116,9 @@ class Service(dbus.service.Object):
                 log(sg.summary(attempt, sg.MAX_ATTEMPTS, outcome, reason, None))
             self.restoring = False
             self.pending.clear()
+            if aborted:
+                log(f"kitty-resurrect: restore stopped with {unopened} window(s) not opened yet")
+                return False   # a window just started may still read its file
             shutil.rmtree(sessions, ignore_errors=True)
             detail = f"{len(work)} kitty window(s)"
             if placed_fallback or unplaced_count:
@@ -1059,7 +1128,9 @@ class Service(dbus.service.Object):
             return False
 
         self.finish_restore = finish
-        GLib.timeout_add(CLAIM_TIMEOUT_MS, finish)
+        self.pacer = pacer
+        if self.pace(pacer, paths, finish):
+            GLib.timeout_add(PACE_TICK_MS, self.pace, pacer, paths, finish)
 
 
 def tag_session(session, tag):

@@ -199,6 +199,7 @@ class ServiceTests(unittest.TestCase):
 
         with mock.patch.object(self.svc_mod, "kitty_alive", return_value=False), \
              mock.patch.object(self.svc_mod, "session_env", return_value={}), \
+             mock.patch.object(self.svc_mod, "session_active", return_value=True), \
              mock.patch.object(self.svc_mod.subprocess, "Popen"), \
              mock.patch.object(self.svc_mod.GLib, "timeout_add", side_effect=cap_ms):
             svc.ledger.start(1000.0)
@@ -210,7 +211,8 @@ class ServiceTests(unittest.TestCase):
             p1 = json.loads(svc.Claim("{w1}", tags[1]))
             self.assertEqual(p0.get("desktops"), ["Desktop_5"])
             self.assertEqual(p1, {})
-            finish_cbs[-1]()
+            svc.pacer.waiting.clear()   # all opened
+            svc.finish_restore()
 
         last = svc.ledger.attempts[-1]
         self.assertNotEqual(last["reason"], "all-claimed", "must not report plain all-claimed when windows went unplaced")
@@ -226,13 +228,15 @@ class ServiceTests(unittest.TestCase):
 
         with mock.patch.object(self.svc_mod, "kitty_alive", return_value=False), \
              mock.patch.object(self.svc_mod, "session_env", return_value={}), \
+             mock.patch.object(self.svc_mod, "session_active", return_value=True), \
              mock.patch.object(self.svc_mod.subprocess, "Popen"), \
              mock.patch.object(self.svc_mod.GLib, "timeout_add", side_effect=lambda ms, fn, *a: finish_cbs.append(fn) or 1):
             svc.ledger.start(1000.0)
             svc.restore(target, retire_after=True, attempt=1)
             tags = list(svc.pending.keys())
             # Nobody claims them -> timeout fires
-            finish_cbs[-1]()
+            svc.pacer.waiting.clear()   # all opened
+            svc.finish_restore()
 
         unpin_text = (self.runtime / "kitty-resurrect-unpin").read_text()
         for t in tags:

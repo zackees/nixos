@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 import journal as jn
+import pacing as pc
 import placement as pl
 import test_service as ts
 
@@ -126,6 +127,7 @@ class Machine(ts.ServiceTests):
         target = svc.newest_dead()
         svc.restore(target, retire_after=True)
         tags = list(svc.pending)
+        self.open_windows(shown)
         main = outputs[0]["name"]
         opened = tags[:shown]
         toks = [pl.extract_window_meta(e["window"])["tokens"][0]
@@ -140,6 +142,26 @@ class Machine(ts.ServiceTests):
                 self.show(f"w{i}", i, reply.get("output", main), reply["desktops"][0], outputs)
         self.update()
         return svc
+
+    def open_windows(self, count=None):
+        """Let time pass until `count` windows (all by default) are started."""
+        pacer, finish = self.svc.pacer, self.svc.finish_restore
+        total = len(pacer.waiting) + len(pacer.started)
+        while pacer.waiting and (count is None or total - len(pacer.waiting) < count):
+            self.clock += pc.SLOT_TIMEOUT
+            self.svc.pace(pacer, mock.MagicMock(), finish)
+
+    def restart_service(self):
+        """The service alone restarts: same login, same kitty, same windows."""
+        login, kwin, alive = self.login, self.kwin, set(self.alive)
+        self.login -= 1
+        svc = self.boot(HOME, self.pid)
+        self.assertEqual(self.login, login)
+        self.kwin, self.alive = kwin, alive
+        return svc
+
+    def kitties_started(self):
+        return sum("systemd-run" in c.args[0] for c in self.svc_mod.subprocess.Popen.call_args_list)
 
     def finish(self):
         self.svc.finish_restore()
@@ -257,8 +279,81 @@ class Machine(ts.ServiceTests):
         for pid in range(200, 200 + jn.MAX_TRIES):
             svc = self.boot(HOME, pid)
             svc.restore(svc.newest_dead(), retire_after=True)
+            self.open_windows()
         self.boot(HOME, 900)
         self.assertFalse(self.svc.lost_restore())
+
+    def test_windows_open_one_after_another(self):
+        self.good_session()
+        svc = self.boot(HOME, 200)
+        svc.restore(svc.newest_dead(), retire_after=True)
+        pacer, finish = svc.pacer, svc.finish_restore
+        self.assertEqual(self.kitties_started(), 1)
+        svc.pace(pacer, {}, finish)                  # too soon
+        self.assertEqual(self.kitties_started(), 1)
+        for _ in range(5):                           # two on their way: full
+            self.clock += pc.GAP
+            svc.pace(pacer, mock.MagicMock(), finish)
+        self.assertEqual(self.kitties_started(), pc.WIDTH)
+        first = next(iter(pacer.started))
+        svc.Claim("w1", first)
+        svc.Placed(first)                            # one in place: the next
+        svc.pace(pacer, mock.MagicMock(), finish)
+        self.assertEqual(self.kitties_started(), 3)
+
+    def test_waiting_for_a_turn_costs_no_try(self):
+        self.good_session()
+        for pid in range(200, 200 + 2 * jn.MAX_TRIES):
+            svc = self.boot(HOME, pid)
+            svc.restore(svc.newest_dead(), retire_after=True)   # one opens, then down
+        self.assertEqual(sorted(e["tries"] for e in svc.journal.pending.values())[0], 0)
+
+    def test_service_restart_opens_only_what_was_not_started(self):
+        self.good_session()
+        svc = self.boot(HOME, 200)
+        svc.restore(svc.newest_dead(), retire_after=True)
+        started = next(iter(svc.pacer.started))
+        svc = self.restart_service()
+        self.assertTrue(svc.lost_restore())
+        svc.restore(None, retire_after=True, attempt=1)
+        self.assertEqual(len(svc.pending), 2)
+        self.assertIn(started, svc.journal.intents)  # the late one keeps its place
+        self.open_windows()
+        self.assertEqual(self.kitties_started(), 3)
+        self.assertFalse(self.restart_service().lost_restore())
+
+    def test_kill_switch_stops_the_queue_and_keeps_the_rest(self):
+        self.good_session()
+        svc = self.boot(HOME, 200)
+        svc.restore(svc.newest_dead(), retire_after=True)
+        pacer, finish = svc.pacer, svc.finish_restore
+        with mock.patch.object(svc, "off", return_value=True):
+            self.assertFalse(svc.pace(pacer, {}, finish))
+        self.assertFalse(svc.restoring)
+        self.assertEqual(svc.last_restore_stats["outcome"], "stopped")
+        self.assertEqual(self.kitties_started(), 1)
+        self.assertEqual(len(svc.journal.unopened()), 2)
+        self.assertTrue(svc.lost_restore())
+
+    def test_kwin_restart_stops_the_queue(self):
+        self.good_session()
+        svc = self.boot(HOME, 200)
+        svc.restore(svc.newest_dead(), retire_after=True)
+        svc.kwin_restarted()
+        self.assertFalse(svc.restoring)
+        self.assertEqual(len(svc.journal.unopened()), 2)
+
+    def test_queue_waits_while_the_session_is_inactive(self):
+        self.good_session()
+        svc = self.boot(HOME, 200)
+        svc.restore(svc.newest_dead(), retire_after=True)
+        pacer, finish = svc.pacer, svc.finish_restore
+        with mock.patch.object(self.svc_mod, "session_active", return_value=False):
+            self.clock += pc.SLOT_TIMEOUT
+            self.assertTrue(svc.pace(pacer, {}, finish))
+        self.assertEqual(self.kitties_started(), 1)
+        self.open_windows()
+        self.assertEqual(self.kitties_started(), 3)
 
     def test_service_restart_keeps_the_pairing(self):
         self.good_session()

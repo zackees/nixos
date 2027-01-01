@@ -40,18 +40,39 @@ class Journal:
 
     def unfinished(self):
         """[(window, place, tries)] of windows that never appeared."""
-        return [(e["window"], e.get("place"), e.get("tries", 1))
-                for e in self.pending.values() if e.get("tries", 1) < MAX_TRIES]
+        return self._work(self.pending.values())
 
-    def begin(self, session, entries, keep=False):
-        """`entries`: [(tag, window, place, tries so far)]. `keep` leaves an
-        earlier restore's missing windows in: a manual restore of some other
-        file does not bring those back."""
-        kept = self.pending if keep else {}
+    def unopened(self):
+        """The same, but only windows nothing was started for. Safe to open
+        while the kitty of that restore is still running: none can be a
+        window that is merely late."""
+        return self._work(e for e in self.pending.values() if not e.get("launched", True))
+
+    @staticmethod
+    def _work(entries):
+        return [(e["window"], e.get("place"), e.get("tries", 1))
+                for e in entries if e.get("tries", 1) < MAX_TRIES]
+
+    def opened_tags(self):
+        return [t for t, e in self.pending.items() if e.get("launched", True)]
+
+    def launched(self, tag):
+        """This window is being started now; only that costs it a try."""
+        e = self.pending.get(tag)
+        if e:
+            e.update(launched=True, tries=e.get("tries", 0) + 1)
+            self.save()
+
+    def begin(self, session, entries, keep=()):
+        """`entries`: [(tag, window, place, tries so far)]. `keep`: tags of an
+        earlier restore's missing windows to leave in, because this one does
+        not bring them back."""
+        kept = {t: self.pending[t] for t in keep if t in self.pending}
         self.session = session
         self.intents = {tag: place for tag, _w, place, _t in entries}
         self.intents.update({tag: e.get("place") for tag, e in kept.items()})
-        self.pending = {tag: {"window": window, "place": place, "tries": tries + 1}
+        self.pending = {tag: {"window": window, "place": place, "tries": tries,
+                              "launched": False}
                         for tag, window, place, tries in entries}
         self.pending.update(kept)
         self.save()

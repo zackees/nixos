@@ -120,6 +120,14 @@ most 5 times until the outputs change again, and never while disabled. "Script
 loaded" now means the script has called in within the last 60 s, not that KWin
 lists it.
 
+A restore opens its windows a few at a time (`pacing.py`): at most 2 on their
+way, 1 s between starts, windows on the showing desktop first. Before, 19 login
+shells and agents started in the same instant. A window that does not appear
+gives up its slot after 15 s, and counts as missing 60 s after its own start.
+The queue waits while the session is inactive or the outputs are unfit, and
+stops on the kill switch or a KWin restart. `journal.json` records which windows
+were started, so a service restart in the same login opens only the others.
+
 ## 3. Tests
 
 - `system/kitty-resurrect/test_durability.py` runs the real service through
