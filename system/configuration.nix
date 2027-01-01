@@ -1116,6 +1116,8 @@ in
       ./chromium-cdp.nix
       ./rustdesk.nix
       ./priority-guard.nix
+      # Agent temp files on the spare NVMe, off the disk the terminals use.
+      ./scratch.nix
       ./build-storage-gc.nix
       ./nautilus.nix
       ./lastpass.nix
