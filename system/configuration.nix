@@ -385,10 +385,10 @@ let
   # RPATH, so autoPatchelfHook is required or the console script dies looking
   # for libgcc_s at a path that never existed. wheel tag cp310-abi3 loads on
   # this python3 (3.13). Pinned by hash: bump url and hash together.
-  ghdVersion = "0.2.1";
+  ghdVersion = "0.3.2";
   ghdSrc = pkgs.fetchurl {
     url = "https://github.com/forge-ci/ghd/releases/download/v${ghdVersion}/ghd-${ghdVersion}-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl";
-    hash = "sha256-IWmD8m2QKkyqa+c+7ilfwe2AhPEfiGqPQwJRZzUQGE4=";
+    hash = "sha256-ayN6x1EpdSIMgcqGaT1s6cwDFUAmHCd8dKOR1izRmR8=";
   };
   ghd = pkgs.python3.pkgs.buildPythonPackage {
     pname = "ghd";
