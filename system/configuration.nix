@@ -1103,6 +1103,7 @@ in
       ./calendar.nix
       ./tasks.nix
       ./cpu-heatmap.nix
+      ./disk-bars.nix
       ./aux-screens-sticky.nix
       ./desktop-history.nix
       ./zoom-screen.nix
@@ -4325,7 +4326,8 @@ in
               # One asynchronous image for all physical cores, rendered out of process.
               "org.niteris.cpu-heatmap"
               "org.kde.plasma.systemmonitor.memory"
-              "org.kde.plasma.systemmonitor.diskusage"
+              # Orange: the main disk. Blue: every mounted disk combined, with the count.
+              "org.niteris.disk-bars"
 
               # Click-through to TMOG for the deep dive.
               {
