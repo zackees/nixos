@@ -30,9 +30,7 @@ nvme0n1     953.9G ext4   scratch         a32ae84f-b9e7-47ca-b657-71ffb6dc5e42 /
 
 ## Filesystems in use
 
-    /dev/nvme0n1: LABEL="scratch" UUID="a32ae84f-b9e7-47ca-b657-71ffb6dc5e42" BLOCK_SIZE="4096" TYPE="ext4"
-    /dev/nvme1n1p2: LABEL="root" UUID="ea0caf0b-ae20-413c-bb57-22a9bdc5719e" BLOCK_SIZE="4096" TYPE="ext4" PARTLABEL="root" PARTUUID="ef4e7f82-f668-42af-9d41-970acffc67e2"
-    /dev/nvme1n1p1: UUID="866F-1102" BLOCK_SIZE="512" TYPE="vfat" PARTUUID="17953ae8-d528-474b-a66b-35f8085b3779"
+
 
 ## Displays
 
@@ -46,10 +44,10 @@ nvme0n1     953.9G ext4   scratch         a32ae84f-b9e7-47ca-b657-71ffb6dc5e42 /
 
     38	obs_mic	PipeWire	float32le 2ch 48000Hz	SUSPENDED
     39	obs_mix.monitor	PipeWire	float32le 2ch 48000Hz	SUSPENDED
-    72	alsa_output.pci-0000_01_00.1.hdmi-stereo.monitor	PipeWire	s32le 2ch 48000Hz	SUSPENDED
-    77	alsa_input.usb-Elgato_Cam_Link_4K_0005C96983000-03.analog-stereo	PipeWire	s16le 2ch 48000Hz	SUSPENDED
-    80	alsa_input.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Mic2__source	PipeWire	float32le 1ch 48000Hz	SUSPENDED
-    82	alsa_output.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Line__sink.monitor	PipeWire	s32le 2ch 48000Hz	RUNNING
-    84	alsa_input.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Mic1__source	PipeWire	float32le 1ch 48000Hz	SUSPENDED
-    86	alsa_output.usb-Elgato_Systems_Elgato_Wave_3_BS38J1A03981-00.analog-stereo.monitor	PipeWire	s24le 2ch 48000Hz	SUSPENDED
-    87	alsa_input.usb-Elgato_Systems_Elgato_Wave_3_BS38J1A03981-00.mono-fallback	PipeWire	s24le 1ch 48000Hz	SUSPENDED
+    69	alsa_output.pci-0000_01_00.1.hdmi-stereo.monitor	PipeWire	s32le 2ch 48000Hz	SUSPENDED
+    74	alsa_input.usb-Elgato_Cam_Link_4K_0005C96983000-03.analog-stereo	PipeWire	s16le 2ch 48000Hz	SUSPENDED
+    77	alsa_output.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Line__sink.monitor	PipeWire	s32le 2ch 48000Hz	RUNNING
+    79	alsa_input.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Mic2__source	PipeWire	float32le 1ch 48000Hz	SUSPENDED
+    81	alsa_input.usb-Focusrite_Scarlett_2i2_USB_Y848YEZ1801BE0-00.HiFi__Mic1__source	PipeWire	float32le 1ch 48000Hz	SUSPENDED
+    83	alsa_output.usb-Elgato_Systems_Elgato_Wave_3_BS38J1A03981-00.analog-stereo.monitor	PipeWire	s24le 2ch 48000Hz	SUSPENDED
+    84	alsa_input.usb-Elgato_Systems_Elgato_Wave_3_BS38J1A03981-00.mono-fallback	PipeWire	s24le 1ch 48000Hz	SUSPENDED
