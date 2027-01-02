@@ -970,6 +970,7 @@ in
       ./priority-guard.nix
       # Agent temp files on the spare NVMe, off the disk the terminals use.
       ./scratch.nix
+      ./cuda-zig.nix
       ./fhs-bin.nix
       ./build-storage-gc.nix
       ./nautilus.nix
